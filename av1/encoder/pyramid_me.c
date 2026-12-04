@@ -341,6 +341,18 @@ static inline int get_search_window_factor(int cur_disp_order_idx,
   return scale_factor;
 }
 
+// Returns the index of the first search zone before sz_idx with the same MV as
+// search zone sz_idx, or -1 if there is none. The refinement of a search zone
+// at the next pyramid level depends only on its MV, so the result of such a
+// zone can be reused rather than searched again.
+static inline int get_duplicate_search_zone(const MvStats *const zone_stats,
+                                            int sz_idx) {
+  for (int idx = 0; idx < sz_idx; ++idx) {
+    if (zone_stats[idx].mv.as_int == zone_stats[sz_idx].mv.as_int) return idx;
+  }
+  return -1;
+}
+
 // Search window scale weight / denom for the q index.
 static inline void get_qp_based_search_area_scale(int qp_index, int *weight,
                                                   int *denom) {
@@ -1184,6 +1196,15 @@ static void pyramid_me_level0(
           &this_sb_stats->pme_stats[pyr_level][sz_idx];
       MvStats *lvl1_pme_stats = &this_sb_stats->pme_stats[PYR_LEVEL1][sz_idx];
 
+      // Reuse the result of an earlier search zone with the same level 1 MV,
+      // as its search is identical.
+      const int dup_sz_idx = get_duplicate_search_zone(
+          this_sb_stats->pme_stats[PYR_LEVEL1], sz_idx);
+      if (dup_sz_idx >= 0) {
+        *this_pme_stats = this_sb_stats->pme_stats[pyr_level][dup_sz_idx];
+        continue;
+      }
+
       // Convert MV precision to match this pyramid level.
       const int orig_x =
           lvl1_pme_stats->mv.as_fullmv.col * 2 - (search_window_w >> 1);
@@ -1250,6 +1271,15 @@ static void pyramid_me_level1(
     for (int sz_idx = 0; sz_idx < PME_SEARCH_ZONES; ++sz_idx) {
       MvStats *const lvl2_pme_stats =
           &this_sb_stats->pme_stats[PYR_LEVEL2][sz_idx];
+
+      // Reuse the result of an earlier search zone with the same level 2 MV,
+      // as its search is identical.
+      const int dup_sz_idx = get_duplicate_search_zone(
+          this_sb_stats->pme_stats[PYR_LEVEL2], sz_idx);
+      if (dup_sz_idx >= 0) {
+        this_pme_stats[sz_idx] = this_pme_stats[dup_sz_idx];
+        continue;
+      }
 
       // Convert MV precision to match this pyramid level.
       const int orig_x =
