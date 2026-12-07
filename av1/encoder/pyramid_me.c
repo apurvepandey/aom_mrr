@@ -946,6 +946,7 @@ static void calc_zero_mv_sad(
   int best_sad = INT_MAX;
 
   const int zero_sad_thresh = cpi->sf.pme_sf.zero_mv_sad_thresh;
+  const int zero_sad_pct = cpi->sf.pme_sf.zero_mv_sad_pct;
   const int zero_sad_safe_lmt_thresh =
       cpi->sf.pme_sf.zero_mv_sad_safe_lmt_thresh;
 
@@ -993,7 +994,7 @@ static void calc_zero_mv_sad(
 
       PmeSbStats *const this_sb_stats = &(*pme_sb_stats)[rf_idx];
       if ((int64_t)(this_sb_stats->zero_mv_sad - best_sad) * 100 >
-          (int64_t)zero_sad_thresh * best_sad)
+          (int64_t)zero_sad_pct * best_sad)
         this_sb_stats->prune_ref = true;
     }
   }
