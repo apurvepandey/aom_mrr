@@ -6891,6 +6891,64 @@ void av1_rd_pick_inter_mode_sb_seg_skip(const AV1_COMP *cpi,
 #endif  // CONFIG_INTERNAL_STATS
 }
 
+// Low bit depth kernels of calc_target_weighted_pred(). wsrc and mask are rows
+// of the OBMC buffers with the given stride, and pred is the prediction from
+// the above or left neighbour.
+
+// Above neighbour: for each of the overlap rows,
+//   wsrc = (MAX_ALPHA - m) * pred * MAX_ALPHA and mask = m * MAX_ALPHA,
+// where m = mask1d[row] and MAX_ALPHA = AOM_BLEND_A64_MAX_ALPHA.
+void av1_calc_obmc_wsrc_above_c(int32_t *wsrc, int32_t *mask, int stride,
+                                const uint8_t *pred, int pred_stride,
+                                const uint8_t *mask1d, int overlap, int width) {
+  for (int row = 0; row < overlap; ++row) {
+    const int m0 = mask1d[row];
+    const int m1 = AOM_BLEND_A64_MAX_ALPHA - m0;
+    const int wsrc_scale = m1 * AOM_BLEND_A64_MAX_ALPHA;
+    const int mask_val = m0 * AOM_BLEND_A64_MAX_ALPHA;
+    for (int col = 0; col < width; ++col) {
+      wsrc[col] = wsrc_scale * pred[col];
+      mask[col] = mask_val;
+    }
+    wsrc += stride;
+    mask += stride;
+    pred += pred_stride;
+  }
+}
+
+// Left neighbour: blends the overlap columns of each row with pred, using
+// mask1d[col].
+void av1_calc_obmc_wsrc_left_c(int32_t *wsrc, int32_t *mask, int stride,
+                               const uint8_t *pred, int pred_stride,
+                               const uint8_t *mask1d, int overlap, int height) {
+  for (int row = 0; row < height; ++row) {
+    for (int col = 0; col < overlap; ++col) {
+      const uint8_t m0 = mask1d[col];
+      const uint8_t m1 = AOM_BLEND_A64_MAX_ALPHA - m0;
+      wsrc[col] = (wsrc[col] >> AOM_BLEND_A64_ROUND_BITS) * m0 +
+                  (pred[col] << AOM_BLEND_A64_ROUND_BITS) * m1;
+      mask[col] = (mask[col] >> AOM_BLEND_A64_ROUND_BITS) * m0;
+    }
+    wsrc += stride;
+    mask += stride;
+    pred += pred_stride;
+  }
+}
+
+// Final step: wsrc = src * MAX_ALPHA^2 - wsrc over the width x height block.
+// The stride of wsrc is width.
+void av1_calc_obmc_wsrc_from_src_c(int32_t *wsrc, const uint8_t *src,
+                                   int src_stride, int width, int height) {
+  const int src_scale = AOM_BLEND_A64_MAX_ALPHA * AOM_BLEND_A64_MAX_ALPHA;
+  for (int row = 0; row < height; ++row) {
+    for (int col = 0; col < width; ++col) {
+      wsrc[col] = src[col] * src_scale - wsrc[col];
+    }
+    wsrc += width;
+    src += src_stride;
+  }
+}
+
 /*!\cond */
 struct calc_target_weighted_pred_ctxt {
   const OBMCBuffer *obmc_buffer;
@@ -6919,27 +6977,22 @@ static inline void calc_target_weighted_pred_above(
   const uint8_t *tmp = ctxt->tmp + rel_mi_col * MI_SIZE;
   const int is_hbd = is_cur_buf_hbd(xd);
 
+  // The values are stored already scaled by AOM_BLEND_A64_MAX_ALPHA, the scale
+  // calc_target_weighted_pred_left() expects.
   if (!is_hbd) {
-    for (int row = 0; row < ctxt->overlap; ++row) {
-      const uint8_t m0 = mask1d[row];
-      const uint8_t m1 = AOM_BLEND_A64_MAX_ALPHA - m0;
-      for (int col = 0; col < op_mi_size * MI_SIZE; ++col) {
-        wsrc[col] = m1 * tmp[col];
-        mask[col] = m0;
-      }
-      wsrc += bw;
-      mask += bw;
-      tmp += ctxt->tmp_stride;
-    }
+    av1_calc_obmc_wsrc_above(wsrc, mask, bw, tmp, ctxt->tmp_stride, mask1d,
+                             ctxt->overlap, op_mi_size * MI_SIZE);
   } else {
     const uint16_t *tmp16 = CONVERT_TO_SHORTPTR(tmp);
 
     for (int row = 0; row < ctxt->overlap; ++row) {
-      const uint8_t m0 = mask1d[row];
-      const uint8_t m1 = AOM_BLEND_A64_MAX_ALPHA - m0;
+      const int m0 = mask1d[row];
+      const int m1 = AOM_BLEND_A64_MAX_ALPHA - m0;
+      const int wsrc_scale = m1 * AOM_BLEND_A64_MAX_ALPHA;
+      const int mask_val = m0 * AOM_BLEND_A64_MAX_ALPHA;
       for (int col = 0; col < op_mi_size * MI_SIZE; ++col) {
-        wsrc[col] = m1 * tmp16[col];
-        mask[col] = m0;
+        wsrc[col] = wsrc_scale * tmp16[col];
+        mask[col] = mask_val;
       }
       wsrc += bw;
       mask += bw;
@@ -6968,18 +7021,8 @@ static inline void calc_target_weighted_pred_left(
   const int is_hbd = is_cur_buf_hbd(xd);
 
   if (!is_hbd) {
-    for (int row = 0; row < op_mi_size * MI_SIZE; ++row) {
-      for (int col = 0; col < ctxt->overlap; ++col) {
-        const uint8_t m0 = mask1d[col];
-        const uint8_t m1 = AOM_BLEND_A64_MAX_ALPHA - m0;
-        wsrc[col] = (wsrc[col] >> AOM_BLEND_A64_ROUND_BITS) * m0 +
-                    (tmp[col] << AOM_BLEND_A64_ROUND_BITS) * m1;
-        mask[col] = (mask[col] >> AOM_BLEND_A64_ROUND_BITS) * m0;
-      }
-      wsrc += bw;
-      mask += bw;
-      tmp += ctxt->tmp_stride;
-    }
+    av1_calc_obmc_wsrc_left(wsrc, mask, bw, tmp, ctxt->tmp_stride, mask1d,
+                            ctxt->overlap, op_mi_size * MI_SIZE);
   } else {
     const uint16_t *tmp16 = CONVERT_TO_SHORTPTR(tmp);
 
@@ -7054,8 +7097,11 @@ static inline void calc_target_weighted_pred(
   assert(xd->plane[0].subsampling_x == 0);
   assert(xd->plane[0].subsampling_y == 0);
 
+  // wsrc and mask are kept scaled by AOM_BLEND_A64_MAX_ALPHA from the start:
+  // the above row handler stores its values with that scale, which the left
+  // column handler expects.
   av1_zero_array(wsrc_buf, bw * bh);
-  for (int i = 0; i < bw * bh; ++i) mask_buf[i] = AOM_BLEND_A64_MAX_ALPHA;
+  for (int i = 0; i < bw * bh; ++i) mask_buf[i] = src_scale;
 
   // handle above row
   if (xd->up_available) {
@@ -7066,11 +7112,6 @@ static inline void calc_target_weighted_pred(
     foreach_overlappable_nb_above(cm, (MACROBLOCKD *)xd,
                                   max_neighbor_obmc[mi_size_wide_log2[bsize]],
                                   calc_target_weighted_pred_above, &ctxt);
-  }
-
-  for (int i = 0; i < bw * bh; ++i) {
-    wsrc_buf[i] *= AOM_BLEND_A64_MAX_ALPHA;
-    mask_buf[i] *= AOM_BLEND_A64_MAX_ALPHA;
   }
 
   // handle left column
@@ -7085,15 +7126,8 @@ static inline void calc_target_weighted_pred(
   }
 
   if (!is_hbd) {
-    const uint8_t *src = x->plane[0].src.buf;
-
-    for (int row = 0; row < bh; ++row) {
-      for (int col = 0; col < bw; ++col) {
-        wsrc_buf[col] = src[col] * src_scale - wsrc_buf[col];
-      }
-      wsrc_buf += bw;
-      src += x->plane[0].src.stride;
-    }
+    av1_calc_obmc_wsrc_from_src(wsrc_buf, x->plane[0].src.buf,
+                                x->plane[0].src.stride, bw, bh);
   } else {
     const uint16_t *src = CONVERT_TO_SHORTPTR(x->plane[0].src.buf);
 

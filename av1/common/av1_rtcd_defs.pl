@@ -585,6 +585,16 @@ if (aom_config("CONFIG_AV1_ENCODER") eq "yes") {
   add_proto qw/void av1_get_energy_distribution_finer/, "const int16_t *diff, int stride, int bw, int bh, float *hordist, float *verdist";
   specialize qw/av1_get_energy_distribution_finer avx2 neon/;
 
+  # Low bit depth kernels of the OBMC target weighted prediction.
+  add_proto qw/void av1_calc_obmc_wsrc_above/, "int32_t *wsrc, int32_t *mask, int stride, const uint8_t *pred, int pred_stride, const uint8_t *mask1d, int overlap, int width";
+  specialize qw/av1_calc_obmc_wsrc_above avx2/;
+
+  add_proto qw/void av1_calc_obmc_wsrc_left/, "int32_t *wsrc, int32_t *mask, int stride, const uint8_t *pred, int pred_stride, const uint8_t *mask1d, int overlap, int height";
+  specialize qw/av1_calc_obmc_wsrc_left avx2/;
+
+  add_proto qw/void av1_calc_obmc_wsrc_from_src/, "int32_t *wsrc, const uint8_t *src, int src_stride, int width, int height";
+  specialize qw/av1_calc_obmc_wsrc_from_src avx2/;
+
   add_proto qw/void av1_interp_cubic_rate_dist/, "const double *p1, const double *p2, double x, double rate_dist_f[2]";
   specialize qw/av1_interp_cubic_rate_dist sse2/;
 

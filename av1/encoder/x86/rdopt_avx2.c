@@ -12,6 +12,7 @@
 #include <assert.h>
 #include <immintrin.h>
 #include "aom_dsp/x86/mem_sse2.h"
+#include "aom_dsp/x86/synonyms.h"
 #include "aom_dsp/x86/synonyms_avx2.h"
 
 #include "config/av1_rtcd.h"
@@ -460,4 +461,96 @@ void av1_get_energy_distribution_finer_avx2(const int16_t *diff, int stride,
   const float e_recip = 1.0f / (float)total;
   for (int j = 0; j < esq_w - 1; ++j) hordist[j] = (float)col_sum[j] * e_recip;
   for (int i = 0; i < esq_h - 1; ++i) verdist[i] = (float)row_sum[i] * e_recip;
+}
+
+// Low bit depth kernels of the OBMC target weighted prediction, see
+// calc_target_weighted_pred() in av1/encoder/rdopt.c. wsrc and mask hold
+// 32-bit values; the widths and heights handled are multiples of 8, except for
+// the overlap of the left neighbour, which can be 4.
+
+void av1_calc_obmc_wsrc_above_avx2(int32_t *wsrc, int32_t *mask, int stride,
+                                   const uint8_t *pred, int pred_stride,
+                                   const uint8_t *mask1d, int overlap,
+                                   int width) {
+  assert(width >= 8 && (width & 7) == 0);
+  for (int row = 0; row < overlap; ++row) {
+    const int m0 = mask1d[row];
+    const __m256i v_wsrc_scale = _mm256_set1_epi32((64 - m0) * 64);
+    const __m256i v_mask = _mm256_set1_epi32(m0 * 64);
+    for (int col = 0; col < width; col += 8) {
+      const __m256i v_p = _mm256_cvtepu8_epi32(xx_loadl_64(pred + col));
+      yy_storeu_256(wsrc + col, _mm256_mullo_epi32(v_p, v_wsrc_scale));
+      yy_storeu_256(mask + col, v_mask);
+    }
+    wsrc += stride;
+    mask += stride;
+    pred += pred_stride;
+  }
+}
+
+void av1_calc_obmc_wsrc_left_avx2(int32_t *wsrc, int32_t *mask, int stride,
+                                  const uint8_t *pred, int pred_stride,
+                                  const uint8_t *mask1d, int overlap,
+                                  int height) {
+  assert(overlap == 4 || overlap == 8 || overlap == 16 || overlap == 32);
+  if (overlap == 4) {
+    const __m128i v_64 = _mm_set1_epi32(64);
+    const __m128i v_m0 = _mm_cvtepu8_epi32(xx_loadl_32(mask1d));
+    const __m128i v_m1 = _mm_sub_epi32(v_64, v_m0);
+    for (int row = 0; row < height; ++row) {
+      const __m128i v_p = _mm_cvtepu8_epi32(xx_loadl_32(pred));
+      const __m128i v_w = _mm_loadu_si128((const __m128i *)wsrc);
+      const __m128i v_m = _mm_loadu_si128((const __m128i *)mask);
+      const __m128i v_w0 = _mm_mullo_epi32(_mm_srai_epi32(v_w, 6), v_m0);
+      const __m128i v_w1 = _mm_mullo_epi32(_mm_slli_epi32(v_p, 6), v_m1);
+      _mm_storeu_si128((__m128i *)wsrc, _mm_add_epi32(v_w0, v_w1));
+      _mm_storeu_si128((__m128i *)mask,
+                       _mm_mullo_epi32(_mm_srai_epi32(v_m, 6), v_m0));
+      wsrc += stride;
+      mask += stride;
+      pred += pred_stride;
+    }
+    return;
+  }
+
+  // The weights of each group of 8 columns, widened once.
+  const __m256i v_64 = _mm256_set1_epi32(64);
+  __m256i v_m0[4], v_m1[4];
+  for (int col = 0; col < overlap; col += 8) {
+    v_m0[col >> 3] = _mm256_cvtepu8_epi32(xx_loadl_64(mask1d + col));
+    v_m1[col >> 3] = _mm256_sub_epi32(v_64, v_m0[col >> 3]);
+  }
+  for (int row = 0; row < height; ++row) {
+    for (int col = 0; col < overlap; col += 8) {
+      const __m256i v_p = _mm256_cvtepu8_epi32(xx_loadl_64(pred + col));
+      const __m256i v_w = yy_loadu_256(wsrc + col);
+      const __m256i v_m = yy_loadu_256(mask + col);
+      const __m256i v_w0 =
+          _mm256_mullo_epi32(_mm256_srai_epi32(v_w, 6), v_m0[col >> 3]);
+      const __m256i v_w1 =
+          _mm256_mullo_epi32(_mm256_slli_epi32(v_p, 6), v_m1[col >> 3]);
+      yy_storeu_256(wsrc + col, _mm256_add_epi32(v_w0, v_w1));
+      yy_storeu_256(mask + col, _mm256_mullo_epi32(_mm256_srai_epi32(v_m, 6),
+                                                   v_m0[col >> 3]));
+    }
+    wsrc += stride;
+    mask += stride;
+    pred += pred_stride;
+  }
+}
+
+void av1_calc_obmc_wsrc_from_src_avx2(int32_t *wsrc, const uint8_t *src,
+                                      int src_stride, int width, int height) {
+  assert(width >= 8 && (width & 7) == 0);
+  for (int row = 0; row < height; ++row) {
+    for (int col = 0; col < width; col += 8) {
+      const __m256i v_s = _mm256_cvtepu8_epi32(xx_loadl_64(src + col));
+      const __m256i v_w = yy_loadu_256(wsrc + col);
+      // src * 4096 - wsrc
+      yy_storeu_256(wsrc + col,
+                    _mm256_sub_epi32(_mm256_slli_epi32(v_s, 12), v_w));
+    }
+    wsrc += width;
+    src += src_stride;
+  }
 }
