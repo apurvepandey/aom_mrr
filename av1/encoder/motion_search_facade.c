@@ -371,7 +371,11 @@ void av1_single_motion_search(const AV1_COMP *const cpi, MACROBLOCK *x,
   // Terminate search with the current ref_idx based on fullpel mv, rate cost,
   // and other known cost.
   int skip_newmv_in_drl = cpi->sf.inter_sf.skip_newmv_in_drl;
-  if (skip_newmv_in_drl >= 4 && mbmi->motion_mode == SIMPLE_TRANSLATION &&
+  // The repeated full-pel MV check is part of level 4 of skip_newmv_in_drl,
+  // and can also be enabled on its own.
+  const int check_fullpel_mv =
+      skip_newmv_in_drl >= 4 || cpi->sf.inter_sf.skip_repeated_fullpel_newmv;
+  if (check_fullpel_mv && mbmi->motion_mode == SIMPLE_TRANSLATION &&
       best_mv->as_int != INVALID_MV) {
     int_mv this_mv;
     this_mv.as_mv = get_mv_from_fullmv(&best_mv->as_fullmv);
@@ -398,6 +402,19 @@ void av1_single_motion_search(const AV1_COMP *const cpi, MACROBLOCK *x,
           // called by handle_new_mv in SIMPLE_TRANSLATION mode, we set the
           // best_mv to INVALID mv to signal that we wish to terminate search
           // for the current mode.
+          if (cpi->sf.inter_sf.skip_repeated_fullpel_newmv == 1 &&
+              args != NULL && args->single_newmv_valid[prev_ref_idx][ref]) {
+            // Keep the result of the earlier DRL candidate available to the
+            // compound modes of the current ref_mv_idx, which are otherwise
+            // not evaluated. It is marked as copied (2) so that it is not
+            // used to prune the NEWMV search of the later DRL candidates.
+            const int_mv prev_mv = args->single_newmv[prev_ref_idx][ref];
+            args->single_newmv[ref_mv_idx][ref] = prev_mv;
+            args->single_newmv_rate[ref_mv_idx][ref] = av1_mv_bit_cost(
+                &prev_mv.as_mv, &ref_mv, mv_costs->nmv_joint_cost,
+                mv_costs->mv_cost_stack, MV_COST_WEIGHT);
+            args->single_newmv_valid[ref_mv_idx][ref] = 2;
+          }
           best_mv->as_int = INVALID_MV;
           return;
         }
@@ -543,7 +560,8 @@ void av1_single_motion_search(const AV1_COMP *const cpi, MACROBLOCK *x,
       int64_t this_model_rd = INT64_MAX;
 
       for (int prev_ref_idx = 0; prev_ref_idx < ref_mv_idx; ++prev_ref_idx) {
-        if (!args->single_newmv_valid[prev_ref_idx][ref]) continue;
+        // Only the MVs found by a search are compared, not the copied ones.
+        if (args->single_newmv_valid[prev_ref_idx][ref] != 1) continue;
 
         const int prev_rate_cost = args->single_newmv_rate[prev_ref_idx][ref] +
                                    mode_info[prev_ref_idx].drl_cost;

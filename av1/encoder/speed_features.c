@@ -867,6 +867,14 @@ static void set_good_speed_feature_framesize_dependent(
 
   if (speed >= 2) {
     sf->inter_sf.skip_newmv_in_drl = boosted ? 1 : !is_720p_or_larger ? 2 : 3;
+    // Enabled on the leaf frames, and on the non-boosted frames of the deepest
+    // layer of the pyramid above them (not in its top layers).
+    const int layer_depth = cpi->ppi->gf_group.layer_depth[cpi->gf_frame_index];
+    const int is_deepest_arf_layer =
+        !boosted && layer_depth > 2 &&
+        layer_depth >= cpi->ppi->gf_group.max_layer_depth - 1;
+    sf->inter_sf.skip_repeated_fullpel_newmv =
+        (speed == 2 && (is_lf_frame || is_deepest_arf_layer)) ? 1 : 0;
     sf->part_sf.ml_4_partition_search_level_index = 2;
     sf->intra_sf.skip_intra_in_interframe = 2;
     sf->intra_sf.ml_skip_intra_in_inter = 2;
@@ -2745,6 +2753,7 @@ static inline void init_inter_sf(INTER_MODE_SPEED_FEATURES *inter_sf) {
   inter_sf->prune_comp_search_by_single_result = 0;
   inter_sf->skip_repeated_ref_mv = 0;
   inter_sf->skip_newmv_in_drl = 0;
+  inter_sf->skip_repeated_fullpel_newmv = 0;
   inter_sf->inter_mode_rd_model_estimation = 0;
   inter_sf->prune_compound_using_single_ref = 0;
   inter_sf->prune_ext_comp_using_neighbors = 0;

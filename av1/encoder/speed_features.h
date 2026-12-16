@@ -1178,6 +1178,17 @@ typedef struct INTER_MODE_SPEED_FEATURES {
   //    level 6: strict threshold).
   int skip_newmv_in_drl;
 
+  // Skip the subpel search of the current ref_mv in NEW_MV mode if the full-pel
+  // search MV is identical to that of an earlier DRL candidate and the full-pel
+  // rate cost is worse/equal. This is the first check of level 4 of
+  // skip_newmv_in_drl, for use with the lower levels of that speed feature.
+  // 0: Disabled.
+  // 1: The MV of the earlier DRL candidate is kept for the compound modes of
+  //    the current ref_mv, so that they are still evaluated.
+  // 2: The compound modes of the current ref_mv that use NEW_MV for this
+  //    reference are not evaluated either.
+  int skip_repeated_fullpel_newmv;
+
   // This speed feature checks duplicate ref MVs among NEARESTMV, NEARMV,
   // GLOBALMV and skips NEARMV or GLOBALMV (in order) if a duplicate is found
   // TODO(any): Instead of skipping repeated ref mv, use the recalculated

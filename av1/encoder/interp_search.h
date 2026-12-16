@@ -73,9 +73,11 @@ typedef struct HandleInterModeArgs {
   int (*single_newmv_rate)[REF_FRAMES];
   /*!
    * Pointer to the first array of a 2D array with the same setup as
-   * single_newmv array above. This is a 2D array to hold a 0 or 1
-   * validity value corresponding to each of the single reference mode motion
-   * vectors held in single_newmv.
+   * single_newmv array above. This is a 2D array to hold the validity value
+   * corresponding to each of the single reference mode motion vectors held in
+   * single_newmv: 0 if not valid, 1 if found by a motion search, and 2 if
+   * copied from an earlier DRL candidate (see the speed feature
+   * skip_repeated_fullpel_newmv).
    */
   int (*single_newmv_valid)[REF_FRAMES];
   /*!
