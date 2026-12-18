@@ -1,0 +1,158 @@
+From 75b52ceb014c2ecfbab3778df797aff2170bece4 Mon Sep 17 00:00:00 2001
+From: Apurve Pandey <apurve@google.com>
+Date: Fri, 18 Dec 2026 10:02:59 +0000
+Subject: [PATCH] Prune rect partitions from split quadrants (1.10x, s2)
+
+---
+ av1/encoder/partition_search.c | 100 +++++++++++++++++++++++++++++++--
+ 1 file changed, 96 insertions(+), 4 deletions(-)
+
+diff --git a/av1/encoder/partition_search.c b/av1/encoder/partition_search.c
+index 87c9933fc6..ca3be91430 100644
+--- a/av1/encoder/partition_search.c
++++ b/av1/encoder/partition_search.c
+@@ -5768,6 +5768,92 @@ static void prune_partitions_after_none(AV1_COMP *const cpi, MACROBLOCK *x,
+   }
+ }
+ 
++static inline int split_mv_l1_dist(MV a, MV b) {
++  const int dr = a.row - b.row;
++  const int dc = a.col - b.col;
++  return (dr < 0 ? -dr : dr) + (dc < 0 ? -dc : dc);
++}
++
++// Prunes HORZ/VERT rectangular partitions at GOOD speed 2 using the already
++// solved 2x2 PARTITION_SPLIT quadrants:
++//   2a) >= 2 non-NONE quadrants with split RD beating NONE by 1.10x.
++//   2c) Directional child vote (incl. AB/4-way) margin >= 2.
++//   2b) All 4 quadrants single-ref inter NONE: matching pair along one axis
++//       (L1 <= 8) with a ref or MV discontinuity (L1 > 16) across the other.
++static void prune_rect_part_using_split_quadrants(
++    const AV1_COMP *cpi, const PC_TREE *pc_tree,
++    PartitionSearchState *part_state, int64_t part_none_rd,
++    int64_t part_split_rd) {
++  const AV1_COMMON *const cm = &cpi->common;
++  const PartitionBlkParams *const bp = &part_state->part_blk_params;
++  if (cpi->oxcf.mode != GOOD || cpi->oxcf.speed != 2 ||
++      frame_is_intra_only(cm) || part_state->terminate_partition_search ||
++      bp->bsize < BLOCK_8X8 ||
++      !av1_is_whole_blk_in_frame(bp, &cm->mi_params)) {
++    return;
++  }
++  if (!part_state->partition_rect_allowed[HORZ] &&
++      !part_state->partition_rect_allowed[VERT]) {
++    return;
++  }
++  int non_none = 0;
++  int cnt_horz = 0;
++  int cnt_vert = 0;
++  bool all_single_inter = true;
++  MV_REFERENCE_FRAME ref0[SUB_PARTITIONS_SPLIT] = { NONE_FRAME };
++  MV mv0[SUB_PARTITIONS_SPLIT] = { { 0, 0 } };
++  for (int i = 0; i < SUB_PARTITIONS_SPLIT; ++i) {
++    const PC_TREE *const child = pc_tree->split[i];
++    if (child == NULL) return;
++    const PARTITION_TYPE pt = child->partitioning;
++    if (pt != PARTITION_NONE) {
++      ++non_none;
++      all_single_inter = false;
++      if (pt == PARTITION_HORZ || pt == PARTITION_HORZ_A ||
++          pt == PARTITION_HORZ_B || pt == PARTITION_HORZ_4) {
++        ++cnt_horz;
++      } else if (pt == PARTITION_VERT || pt == PARTITION_VERT_A ||
++                 pt == PARTITION_VERT_B || pt == PARTITION_VERT_4) {
++        ++cnt_vert;
++      }
++    } else if (child->none != NULL && is_inter_block(&child->none->mic) &&
++               child->none->mic.ref_frame[1] <= INTRA_FRAME) {
++      ref0[i] = child->none->mic.ref_frame[0];
++      mv0[i] = child->none->mic.mv[0].as_mv;
++    } else {
++      all_single_inter = false;
++    }
++  }
++  if (non_none >= 2 && part_none_rd < INT64_MAX && part_split_rd < INT64_MAX &&
++      (double)part_split_rd * 1.10 < (double)part_none_rd) {
++    part_state->prune_rect_part[HORZ] = 1;
++    part_state->prune_rect_part[VERT] = 1;
++    return;
++  }
++  if (cnt_horz - cnt_vert >= 2) part_state->prune_rect_part[VERT] = 1;
++  if (cnt_vert - cnt_horz >= 2) part_state->prune_rect_part[HORZ] = 1;
++  if (all_single_inter) {
++    const bool eq01 =
++        ref0[0] == ref0[1] && split_mv_l1_dist(mv0[0], mv0[1]) <= 8;
++    const bool eq23 =
++        ref0[2] == ref0[3] && split_mv_l1_dist(mv0[2], mv0[3]) <= 8;
++    const bool eq02 =
++        ref0[0] == ref0[2] && split_mv_l1_dist(mv0[0], mv0[2]) <= 8;
++    const bool eq13 =
++        ref0[1] == ref0[3] && split_mv_l1_dist(mv0[1], mv0[3]) <= 8;
++    const bool ne01 =
++        ref0[0] != ref0[1] || split_mv_l1_dist(mv0[0], mv0[1]) > 16;
++    const bool ne23 =
++        ref0[2] != ref0[3] || split_mv_l1_dist(mv0[2], mv0[3]) > 16;
++    const bool ne02 =
++        ref0[0] != ref0[2] || split_mv_l1_dist(mv0[0], mv0[2]) > 16;
++    const bool ne13 =
++        ref0[1] != ref0[3] || split_mv_l1_dist(mv0[1], mv0[3]) > 16;
++    if (eq01 && eq23 && (ne02 || ne13)) part_state->prune_rect_part[VERT] = 1;
++    if (eq02 && eq13 && (ne01 || ne23)) part_state->prune_rect_part[HORZ] = 1;
++  }
++}
++
+ // Decide early termination and rectangular partition pruning
+ // based on PARTITION_NONE and PARTITION_SPLIT costs.
+ static void prune_partitions_after_split(
+@@ -5969,7 +6055,7 @@ static inline double get_split_partition_penalty(
+ }
+ 
+ // PARTITION_SPLIT search.
+-static void split_partition_search(const PartSearchFixedCtx *sctx,
++static bool split_partition_search(const PartSearchFixedCtx *sctx,
+                                    MACROBLOCK *x, PC_TREE *pc_tree,
+                                    SIMPLE_MOTION_DATA_TREE *sms_tree,
+                                    RD_SEARCH_MACROBLOCK_CONTEXT *x_ctx,
+@@ -5978,7 +6064,7 @@ static void split_partition_search(const PartSearchFixedCtx *sctx,
+   // Check if partition split is allowed.
+   if (part_search_state->terminate_partition_search ||
+       !part_search_state->do_square_split)
+-    return;
++    return false;
+ 
+   AV1_COMP *const cpi = sctx->cpi;
+   const AV1_COMMON *const cm = &cpi->common;
+@@ -6143,6 +6229,7 @@ static void split_partition_search(const PartSearchFixedCtx *sctx,
+   // happens for this case
+   if (bsize <= x->sb_enc.max_partition_size || bsize == sctx->sb_size)
+     av1_restore_context(x, x_ctx, mi_row, mi_col, bsize, sctx->num_planes);
++  return reached_last_index != 0;
+ }
+ 
+ #if COLLECT_MOTION_SEARCH_FEATURE_SB
+@@ -7447,8 +7534,9 @@ BEGIN_PARTITION_SEARCH:
+ #endif
+   // PARTITION_SPLIT search stage.
+   int64_t part_split_rd = INT64_MAX;
+-  split_partition_search(sctx, x, pc_tree, sms_tree, &x_ctx, &part_search_state,
+-                         &best_rdc, &part_split_rd);
++  const bool split_all4 = split_partition_search(
++      sctx, x, pc_tree, sms_tree, &x_ctx, &part_search_state, &best_rdc,
++      &part_split_rd);
+ #if CONFIG_COLLECT_COMPONENT_TIMING
+   end_timing(cpi, split_partition_search_time);
+ #endif
+@@ -7477,6 +7565,10 @@ BEGIN_PARTITION_SEARCH:
+ #if CONFIG_COLLECT_COMPONENT_TIMING
+   start_timing(cpi, rectangular_partition_search_time);
+ #endif
++  if (split_all4 && !x->must_find_valid_partition) {
++    prune_rect_part_using_split_quadrants(
++        cpi, pc_tree, &part_search_state, part_none_rd, part_split_rd);
++  }
+   // Rectangular partitions search stage.
+   rectangular_partition_search(sctx, x, pc_tree, &x_ctx, &part_search_state,
+                                &best_rdc, rect_part_win_info, HORZ, VERT);
+-- 
+2.98.0.rc1.299.g237ac43ce3-goog
+

@@ -1,0 +1,24 @@
+From cdff7be4955e9a07d9ade9a6b32b0ca14c60a1d9 Mon Sep 17 00:00:00 2001
+From: Apurve Pandey <apurve@google.com>
+Date: Fri, 18 Dec 2026 10:03:01 +0000
+Subject: [PATCH] Enable fast_wedge_mask_search for >=720p (speed 2)
+
+---
+ av1/encoder/speed_features.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/av1/encoder/speed_features.c b/av1/encoder/speed_features.c
+index d3662e6463..b316fb5ba0 100644
+--- a/av1/encoder/speed_features.c
++++ b/av1/encoder/speed_features.c
+@@ -931,6 +931,7 @@ static void set_good_speed_feature_framesize_dependent(
+       sf->mv_sf.auto_mv_step_size = 1;
+       sf->mv_sf.subpel_search_method[SUBPEL_SEARCH_COMPOUND] =
+           SUBPEL_TREE_PRUNED;
++      if (speed == 2) sf->inter_sf.enable_fast_wedge_mask_search = 1;
+     }
+ 
+     if (!is_720p_or_larger) {
+-- 
+2.98.0.rc1.299.g237ac43ce3-goog
+

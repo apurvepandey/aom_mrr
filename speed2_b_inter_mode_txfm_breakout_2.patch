@@ -1,0 +1,26 @@
+From 73722b6f8c574737a4020be4046b3efba78208d2 Mon Sep 17 00:00:00 2001
+From: Apurve Pandey <apurve@google.com>
+Date: Fri, 18 Dec 2026 10:03:03 +0000
+Subject: [PATCH] Set inter_mode_txfm_breakout to 2 at speed 2
+
+---
+ av1/encoder/speed_features.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/av1/encoder/speed_features.c b/av1/encoder/speed_features.c
+index d3662e6463..1a34969e80 100644
+--- a/av1/encoder/speed_features.c
++++ b/av1/encoder/speed_features.c
+@@ -1414,7 +1414,8 @@ static void set_good_speed_features_framesize_independent(
+     sf->inter_sf.selective_ref_frame = 3;
+     sf->inter_sf.reuse_mask_search_results = 1;
+     set_txfm_rd_gate_level(sf->inter_sf.txfm_rd_gate_level, boosted ? 0 : 1);
+-    sf->inter_sf.inter_mode_txfm_breakout = boosted ? 0 : 1;
++    sf->inter_sf.inter_mode_txfm_breakout =
++        boosted ? 0 : (speed == 2 ? 2 : 1);
+     sf->inter_sf.alt_ref_search_fp = 1;
+     sf->inter_sf.prune_single_ref = boosted ? 1 : 2;
+     sf->inter_sf.skip_interintra_using_top_smooth_rd_lvl = 2;
+-- 
+2.98.0.rc1.299.g237ac43ce3-goog
+

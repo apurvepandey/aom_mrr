@@ -1,0 +1,24 @@
+From 2d8983d0443abf657e2dac42f867f18828067171 Mon Sep 17 00:00:00 2001
+From: Apurve Pandey <apurve@google.com>
+Date: Fri, 18 Dec 2026 10:03:04 +0000
+Subject: [PATCH] Enable winner_mode_for_coeff_opt non-boost (speed 2)
+
+---
+ av1/encoder/speed_features.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/av1/encoder/speed_features.c b/av1/encoder/speed_features.c
+index d3662e6463..85013cf6b7 100644
+--- a/av1/encoder/speed_features.c
++++ b/av1/encoder/speed_features.c
+@@ -1448,6 +1448,7 @@ static void set_good_speed_features_framesize_independent(
+         boosted ? 0 : (is_lf_frame ? 2 : 1);
+     sf->winner_mode_sf.prune_winner_mode_eval_level =
+         boosted ? 0 : (is_lf_frame ? 4 : 2);
++    sf->winner_mode_sf.enable_winner_mode_for_coeff_opt = boosted ? 0 : 1;
+     sf->mv_sf.prune_mesh_search = PRUNE_MESH_SEARCH_LVL_1;
+     // Use faster motion search on non-reference leaf frames.
+     if (is_lf_frame) {
+-- 
+2.98.0.rc1.299.g237ac43ce3-goog
+

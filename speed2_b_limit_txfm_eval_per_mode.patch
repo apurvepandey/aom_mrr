@@ -1,0 +1,24 @@
+From bb6debb7ce0edc047b5424b72024083cc654d2b8 Mon Sep 17 00:00:00 2001
+From: Apurve Pandey <apurve@google.com>
+Date: Fri, 18 Dec 2026 10:03:02 +0000
+Subject: [PATCH] Enable limit_txfm_eval_per_mode lvl 1 (speed 2)
+
+---
+ av1/encoder/speed_features.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/av1/encoder/speed_features.c b/av1/encoder/speed_features.c
+index d3662e6463..a0f814a430 100644
+--- a/av1/encoder/speed_features.c
++++ b/av1/encoder/speed_features.c
+@@ -1406,6 +1406,7 @@ static void set_good_speed_features_framesize_independent(
+     // clips (e.g. 5% loss on dinner_1080p). We need to examine the sequence a
+     // bit more closely to figure out why.
+     sf->inter_sf.adaptive_rd_thresh = 1;
++    if (speed == 2) sf->inter_sf.limit_txfm_eval_per_mode = boosted ? 0 : 1;
+     sf->inter_sf.disable_interinter_wedge_var_thresh = 100;
+     sf->inter_sf.fast_interintra_wedge_search = 1;
+     sf->inter_sf.prune_comp_search_by_single_result = boosted ? 4 : 1;
+-- 
+2.98.0.rc1.299.g237ac43ce3-goog
+

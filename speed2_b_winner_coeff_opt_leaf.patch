@@ -1,0 +1,24 @@
+From ed448dde02a0fdf979aae69d8997d813b87bff29 Mon Sep 17 00:00:00 2001
+From: Apurve Pandey <apurve@google.com>
+Date: Fri, 18 Dec 2026 10:03:04 +0000
+Subject: [PATCH] Enable winner_mode_for_coeff_opt on leaf (speed 2)
+
+---
+ av1/encoder/speed_features.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/av1/encoder/speed_features.c b/av1/encoder/speed_features.c
+index d3662e6463..bce74473b9 100644
+--- a/av1/encoder/speed_features.c
++++ b/av1/encoder/speed_features.c
+@@ -1457,6 +1457,7 @@ static void set_good_speed_features_framesize_independent(
+       if (get_mode_q_level(cpi) <= 96) {
+         sf->mv_sf.warp_search_method = WARP_SEARCH_DIAMOND;
+       }
++      sf->winner_mode_sf.enable_winner_mode_for_coeff_opt = 1;
+     }
+     sf->mv_sf.subpel_search_method[SUBPEL_SEARCH_TF] = SUBPEL_TREE;
+     sf->mv_sf.subpel_search_method[SUBPEL_SEARCH_TPL] = SUBPEL_TREE;
+-- 
+2.98.0.rc1.299.g237ac43ce3-goog
+

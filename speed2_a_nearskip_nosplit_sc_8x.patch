@@ -1,0 +1,83 @@
+From 89ec34b9e2b5d3fe220f039d388e9066f3822e6a Mon Sep 17 00:00:00 2001
+From: Apurve Pandey <apurve@google.com>
+Date: Fri, 18 Dec 2026 10:03:00 +0000
+Subject: [PATCH] Skip split on near-skip SC blocks at 8x thr (speed 2)
+
+---
+ av1/encoder/partition_search.c | 53 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 53 insertions(+)
+
+diff --git a/av1/encoder/partition_search.c b/av1/encoder/partition_search.c
+index 87c9933fc6..0c3c0009ab 100644
+--- a/av1/encoder/partition_search.c
++++ b/av1/encoder/partition_search.c
+@@ -5854,6 +5854,54 @@ static inline void prune_rect_part_using_none_pred_mode(
+   }
+ }
+ 
++// Skips PARTITION_SPLIT on screen-content frames at GOOD speed 2 when NONE is
++// a non-NEWMV, unsplit-TX inter block within 8x of breakout thresholds.
++static inline bool should_skip_split_near_skip_sc(
++    const AV1_COMP *cpi, const PC_TREE *pc_tree,
++    const PartitionSearchState *part_state, int64_t part_none_rd) {
++  const AV1_COMMON *const cm = &cpi->common;
++  const PartitionBlkParams *const bp = &part_state->part_blk_params;
++  const BLOCK_SIZE bsize = bp->bsize;
++  if (cpi->oxcf.mode != GOOD || cpi->oxcf.speed != 2 ||
++      frame_is_intra_only(cm) || !cm->features.allow_screen_content_tools ||
++      part_state->terminate_partition_search || !part_state->do_square_split ||
++      !part_state->found_best_partition || bsize < BLOCK_16X16 ||
++      !av1_is_whole_blk_in_frame(bp, &cm->mi_params) || pc_tree->none == NULL ||
++      part_none_rd == INT64_MAX ||
++      pc_tree->none->rd_stats.rate == INT_MAX) {
++    return false;
++  }
++  const PICK_MODE_CONTEXT *const ctx = pc_tree->none;
++  if (ctx->skippable || !is_inter_block(&ctx->mic) ||
++      have_newmv_in_inter_mode(ctx->mic.mode)) {
++    return false;
++  }
++  const int64_t dist_thr =
++      cpi->sf.part_sf.partition_search_breakout_dist_thr >>
++      ((2 * (MAX_SB_SIZE_LOG2 - 2)) -
++       (mi_size_wide_log2[bsize] + mi_size_high_log2[bsize]));
++  const int64_t rate_thr =
++      (int64_t)cpi->sf.part_sf.partition_search_breakout_rate_thr *
++      num_pels_log2_lookup[bsize];
++  if (ctx->rd_stats.dist >= 8 * dist_thr ||
++      (int64_t)ctx->rd_stats.rate >= 8 * rate_thr) {
++    return false;
++  }
++  const TX_SIZE max_tx = max_txsize_rect_lookup[bsize];
++  const int mi_w = mi_size_wide[bsize];
++  const int mi_h = mi_size_high[bsize];
++  for (int r = 0; r < mi_h; ++r) {
++    for (int c = 0; c < mi_w; ++c) {
++      const int idx = av1_get_txb_size_index(bsize, r, c);
++      if (idx >= 0 && idx < INTER_TX_SIZE_BUF_LEN &&
++          ctx->mic.inter_tx_size[idx] != max_tx) {
++        return false;
++      }
++    }
++  }
++  return true;
++}
++
+ // PARTITION_NONE search.
+ static void none_partition_search(
+     const PartSearchFixedCtx *sctx, MACROBLOCK *x, PC_TREE *pc_tree,
+@@ -7438,6 +7486,11 @@ BEGIN_PARTITION_SEARCH:
+   int64_t part_none_rd = INT64_MAX;
+   none_partition_search(sctx, x, pc_tree, sms_tree, &x_ctx, &part_search_state,
+                         &best_rdc, &pb_source_variance, none_rd, &part_none_rd);
++  if (!x->must_find_valid_partition &&
++      should_skip_split_near_skip_sc(cpi, pc_tree, &part_search_state,
++                                     part_none_rd)) {
++    part_search_state.do_square_split = 0;
++  }
+ 
+ #if CONFIG_COLLECT_COMPONENT_TIMING
+   end_timing(cpi, none_partition_search_time);
+-- 
+2.98.0.rc1.299.g237ac43ce3-goog
+

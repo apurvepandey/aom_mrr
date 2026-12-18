@@ -1,0 +1,24 @@
+From 2ef19214ca2fbffc109814972dfa5c8faa730830 Mon Sep 17 00:00:00 2001
+From: Apurve Pandey <apurve@google.com>
+Date: Fri, 18 Dec 2026 10:03:03 +0000
+Subject: [PATCH] Enable perform_best_rd_based_gating_for_chroma (s2)
+
+---
+ av1/encoder/speed_features.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/av1/encoder/speed_features.c b/av1/encoder/speed_features.c
+index d3662e6463..81824b06f1 100644
+--- a/av1/encoder/speed_features.c
++++ b/av1/encoder/speed_features.c
+@@ -1423,6 +1423,7 @@ static void set_good_speed_features_framesize_independent(
+ 
+     sf->intra_sf.intra_pruning_with_hog = 2;
+     sf->intra_sf.skip_filter_intra_in_inter_frames = 1;
++    if (speed == 2) sf->inter_sf.perform_best_rd_based_gating_for_chroma = 1;
+ 
+     sf->tpl_sf.prune_starting_mv = 1;
+     sf->tpl_sf.search_method = DIAMOND;
+-- 
+2.98.0.rc1.299.g237ac43ce3-goog
+

@@ -1,0 +1,26 @@
+From 5b33e56969b606e8555a83381869fa215224ca31 Mon Sep 17 00:00:00 2001
+From: Apurve Pandey <apurve@google.com>
+Date: Fri, 18 Dec 2026 10:03:02 +0000
+Subject: [PATCH] Drop low_q cap on winner-mode tx size leaf (speed 2)
+
+---
+ av1/encoder/speed_features.c | 3 +--
+ 1 file changed, 1 insertion(+), 2 deletions(-)
+
+diff --git a/av1/encoder/speed_features.c b/av1/encoder/speed_features.c
+index d3662e6463..690d7d6b3a 100644
+--- a/av1/encoder/speed_features.c
++++ b/av1/encoder/speed_features.c
+@@ -942,8 +942,7 @@ static void set_good_speed_feature_framesize_dependent(
+   }
+ 
+   if (speed == 2) {
+-    const int low_q = get_mode_q_level(cpi) <= 96;
+-    if (is_480p_or_larger && low_q && is_lf_frame && !frame_is_intra_only(cm)) {
++    if (is_480p_or_larger && is_lf_frame && !frame_is_intra_only(cm)) {
+       sf->winner_mode_sf.enable_winner_mode_for_tx_size_srch = 1;
+       sf->tx_sf.tx_type_search.winner_mode_tx_type_pruning = 1;
+     }
+-- 
+2.98.0.rc1.299.g237ac43ce3-goog
+

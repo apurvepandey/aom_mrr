@@ -1,0 +1,113 @@
+From 58790cb106e65387e48a5b953fe93c495525f8e8 Mon Sep 17 00:00:00 2001
+From: Apurve Pandey <apurve@google.com>
+Date: Fri, 18 Dec 2026 10:03:00 +0000
+Subject: [PATCH] Prune rect partitions on uniform TPL MV (speed 2)
+
+---
+ av1/encoder/partition_search.c | 76 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 76 insertions(+)
+
+diff --git a/av1/encoder/partition_search.c b/av1/encoder/partition_search.c
+index 87c9933fc6..ad074970ca 100644
+--- a/av1/encoder/partition_search.c
++++ b/av1/encoder/partition_search.c
+@@ -43,6 +43,7 @@
+ #include "av1/encoder/partition_strategy.h"
+ #include "av1/encoder/reconinter_enc.h"
+ #include "av1/encoder/tokenize.h"
++#include "av1/encoder/tpl_model.h"
+ #include "av1/encoder/var_based_part.h"
+ #include "av1/encoder/av1_ml_partition_models.h"
+ 
+@@ -5811,6 +5812,77 @@ static void prune_partitions_after_split(
+   }
+ }
+ 
++static inline int tpl_mv_l1_dist(MV a, MV b) {
++  const int dr = a.row - b.row;
++  const int dc = a.col - b.col;
++  return (dr < 0 ? -dr : dr) + (dc < 0 ? -dc : dc);
++}
++
++// Prunes HORZ/VERT rectangular partitions at GOOD speed 2 when NONE is the
++// current best single-ref inter partition (bsize >= 32x32) and every covered
++// TPL unit is inter with the same reference frame and MV within L1 <= 4.
++static void prune_rect_part_using_tpl_mv(const AV1_COMP *cpi,
++                                         const PC_TREE *pc_tree,
++                                         PartitionSearchState *part_state,
++                                         int64_t part_none_rd) {
++  const AV1_COMMON *const cm = &cpi->common;
++  const PartitionBlkParams *const bp = &part_state->part_blk_params;
++  const BLOCK_SIZE bsize = bp->bsize;
++  if (cpi->oxcf.mode != GOOD || cpi->oxcf.speed != 2 ||
++      frame_is_intra_only(cm) || part_state->terminate_partition_search ||
++      pc_tree->partitioning != PARTITION_NONE || bsize < BLOCK_32X32 ||
++      !av1_is_whole_blk_in_frame(bp, &cm->mi_params) || pc_tree->none == NULL ||
++      part_none_rd == INT64_MAX) {
++    return;
++  }
++  const MB_MODE_INFO *const mbmi = &pc_tree->none->mic;
++  if (!is_inter_block(mbmi) || mbmi->ref_frame[1] > INTRA_FRAME) return;
++  if (!av1_tpl_stats_ready(&cpi->ppi->tpl_data, cpi->gf_frame_index)) return;
++  const TplParams *const tpl_data = &cpi->ppi->tpl_data;
++  const TplDepFrame *const tf = &tpl_data->tpl_frame[cpi->gf_frame_index];
++  if (tf->tpl_stats_ptr == NULL) return;
++  const int sh = tpl_data->tpl_stats_block_mis_log2;
++  const int step = 1 << sh;
++  const int bw_mi = mi_size_wide[bsize];
++  const int bh_mi = mi_size_high[bsize];
++  if (bw_mi < 2 * step || bh_mi < 2 * step ||
++      ((bp->mi_row + bh_mi - step) >> sh) >= tf->height ||
++      ((bp->mi_col + bw_mi - step) >> sh) >= tf->width) {
++    return;
++  }
++  const int target_ref = mbmi->ref_frame[0] - LAST_FRAME;
++  if (target_ref < 0 || target_ref >= INTER_REFS_PER_FRAME) return;
++  const MV none_mv = mbmi->mv[0].as_mv;
++  int min_r = INT_MAX, max_r = INT_MIN, min_c = INT_MAX, max_c = INT_MIN;
++  MV first_mv = { 0, 0 };
++  bool first = true;
++  for (int r = 0; r < bh_mi; r += step) {
++    for (int c = 0; c < bw_mi; c += step) {
++      const int pos =
++          av1_tpl_ptr_pos(bp->mi_row + r, bp->mi_col + c, tf->stride, sh);
++      const TplDepStats *const st = &tf->tpl_stats_ptr[pos];
++      if (!(st->inter_cost < st->intra_cost) ||
++          st->ref_frame_index[0] != target_ref) {
++        return;
++      }
++      const MV mv = st->mv[target_ref].as_mv;
++      if (first) {
++        first_mv = mv;
++        first = false;
++      }
++      if (mv.row < min_r) min_r = mv.row;
++      if (mv.row > max_r) max_r = mv.row;
++      if (mv.col < min_c) min_c = mv.col;
++      if (mv.col > max_c) max_c = mv.col;
++    }
++  }
++  if (!first && tpl_mv_l1_dist(first_mv, none_mv) <= 4 &&
++      (max_r - min_r) + (max_c - min_c) <= 4) {
++    part_state->prune_rect_part[HORZ] = 1;
++    part_state->prune_rect_part[VERT] = 1;
++  }
++}
++
+ // Returns true if either of the left and top neighbor blocks is larger than
+ // the current block; false otherwise.
+ static inline bool is_neighbor_blk_larger_than_cur_blk(const MACROBLOCKD *xd,
+@@ -7459,6 +7531,10 @@ BEGIN_PARTITION_SEARCH:
+       !x->must_find_valid_partition && !is_sb_root) {
+     part_search_state.terminate_partition_search = 1;
+   }
++  if (!x->must_find_valid_partition) {
++    prune_rect_part_using_tpl_mv(cpi, pc_tree, &part_search_state,
++                                 part_none_rd);
++  }
+ 
+   // Do not evaluate non-square partitions if NONE partition did not choose a
+   // newmv mode and is skippable.
+-- 
+2.98.0.rc1.299.g237ac43ce3-goog
+
