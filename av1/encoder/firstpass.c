@@ -1350,6 +1350,14 @@ void av1_first_pass(AV1_COMP *cpi, const int64_t ts_duration) {
 
   // Prepare the speed features
   av1_set_speed_features_framesize_independent(cpi, cpi->oxcf.speed);
+  // av1_set_speed_features_framesize_independent() resets use_downsampled_sad
+  // to 0 without re-running framesize-dependent (>= 720p) or speed > 2
+  // overrides. Restore downsampled SAD for GOOD mode first pass; screen
+  // content uses BLOCK_8X8 and is excluded by block_size_high[bsize] >= 16.
+  if (cpi->oxcf.mode == GOOD &&
+      (AOMMIN(cm->width, cm->height) >= 720 || cpi->oxcf.speed > 2)) {
+    cpi->sf.mv_sf.use_downsampled_sad = 2;
+  }
 
   // Unit size for the first pass encoding.
   const BLOCK_SIZE fp_block_size =
