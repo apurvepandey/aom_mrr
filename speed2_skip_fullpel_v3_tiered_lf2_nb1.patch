@@ -1,0 +1,39 @@
+From 278ae45ff4a28a33db5bf0ec8bed8ab0463af5a3 Mon Sep 17 00:00:00 2001
+From: Apurve Pandey <apurve@google.com>
+Date: Wed, 23 Dec 2026 18:00:54 +0000
+Subject: [PATCH] av1: Enable tiered skip_fullpel_search_using_startmv_refmv at
+ speed 2
+
+Enable skip_fullpel_search_using_startmv_refmv for GOOD mode speed 2 on
+non-boosted inter frames using a tiered pyramid schedule matching
+motion_mode_for_winner_cand:
+- boosted frames (KF / ARF): 0 (disabled)
+- non-boosted internal reference frames: 1 (4-neighbor L1 <= 1)
+- non-reference leaf frames (LF_UPDATE): 2 (8-neighbor L_inf <= 1)
+
+Local 2-pass GOOD speed 2 results (a46f93a7a4):
+- 4-QP BD-rate: +0.070% avg on complex multi-motion (360p: +0.010%,
+  480p: +0.094%, 720p: +0.106%), -0.338% avg across all 5 clips.
+- 1T ABBA speedup: +1.38% avg on 17f (+1.74% 360p, +0.89% 480p,
+  +1.51% 720p), outperforming uniform !boosted=2 on both speed and quality.
+---
+ av1/encoder/speed_features.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/av1/encoder/speed_features.c b/av1/encoder/speed_features.c
+index a599ff5201..3c57a7f4ec 100644
+--- a/av1/encoder/speed_features.c
++++ b/av1/encoder/speed_features.c
+@@ -941,6 +941,9 @@ static void set_good_speed_feature_framesize_dependent(
+   }
+ 
+   if (speed == 2) {
++    if (!boosted && !frame_is_intra_only(cm)) {
++      sf->mv_sf.skip_fullpel_search_using_startmv_refmv = is_lf_frame ? 2 : 1;
++    }
+     const int low_q = get_mode_q_level(cpi) <= 96;
+     if (is_480p_or_larger && low_q && is_lf_frame && !frame_is_intra_only(cm)) {
+       sf->winner_mode_sf.enable_winner_mode_for_tx_size_srch = 1;
+-- 
+2.98.0.rc2.307.g244b56dba8-goog
+
