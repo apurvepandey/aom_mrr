@@ -1,0 +1,100 @@
+From 0543a0a67065a0f0513697564a07a7a8509f84ed Mon Sep 17 00:00:00 2001
+From: Apurve Pandey <apurve@google.com>
+Date: Sat, 26 Dec 2026 14:45:22 +0000
+Subject: [PATCH] av1: Add 4-nb start + 2-nb horizontal ref skip_fullpel_search
+ for speed 2
+
+Add level 3 to skip_fullpel_search_using_startmv_refmv and enable it on
+non-boosted inter frames for GOOD mode speed 2 (leaving speeds <= 1,
+speeds >= 3, REALTIME, and ALLINTRA bit-exact unchanged).
+
+Level 3 allows the 4 cardinal full-pel neighbors (L1 <= 1) for start MV
+while restricting ref MV to the 2 horizontal neighbors (row_diff == 0,
+col_diff <= 1).
+
+Local 2-pass GOOD speed-2 verification on a46f93a7a4 (x86_64 AVX2, 7
+clips x 2 disjoint 4-QP grids: [32,40,48,56] and [34,42,50,58]):
+- Prune rate: 73% of 4-neighbor level 1 (nat_360p + pan_480p @ cq=43)
+- Combined 8-QP speedup: +4.25% total CPU (avg +2.48%) vs +4.81%
+  for upstream 4-neighbor level 1
+- Combined 8-QP PSNR-Avg BD-rate: -0.150% (median -0.077%)
+- Natural-5 PSNR-Avg BD-rate: -0.066% (P -0.061% / H -0.071%) vs
+  +0.083% for upstream 4-neighbor level 1
+- Worst-clip PSNR-Y across all 14 curves: +0.394% (vs +0.836%)
+- NA/NT tradeoff slope: -0.015 (vs +0.016)
+- 100% aomdec decode pass (1T and 4T --row-mt=1); thread-safe.
+
+STATS_CHANGED
+---
+ av1/encoder/motion_search_facade.c | 12 ++++++++++--
+ av1/encoder/speed_features.c       |  3 +++
+ av1/encoder/speed_features.h       |  2 ++
+ 3 files changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/av1/encoder/motion_search_facade.c b/av1/encoder/motion_search_facade.c
+index c501cdefab..635f4cacbb 100644
+--- a/av1/encoder/motion_search_facade.c
++++ b/av1/encoder/motion_search_facade.c
+@@ -197,6 +197,8 @@ void av1_single_motion_search(const AV1_COMP *const cpi, MACROBLOCK *x,
+   // TODO(any): Test the speed feature for OBMC_CAUSAL mode.
+   if (cpi->sf.mv_sf.skip_fullpel_search_using_startmv_refmv &&
+       mbmi->motion_mode == SIMPLE_TRANSLATION) {
++    const int skip_fp_lvl =
++        cpi->sf.mv_sf.skip_fullpel_search_using_startmv_refmv;
+     for (int cand_idx = 0; cand_idx < cand_cnt; cand_idx++) {
+       int_mv *fmv_cand = &cand[cand_idx].fmv;
+       int skip_cand_mv = 0;
+@@ -235,7 +237,13 @@ void av1_single_motion_search(const AV1_COMP *const cpi, MACROBLOCK *x,
+         const int ref_mv_col_diff =
+             abs(this_fullpel_ref_mv.col - fullpel_ref_mv.col);
+ 
+-        if (cpi->sf.mv_sf.skip_fullpel_search_using_startmv_refmv >= 2) {
++        if (skip_fp_lvl == 3) {
++          if ((start_mv_row_diff + start_mv_col_diff <= 1) &&
++              ref_mv_row_diff == 0 && ref_mv_col_diff <= 1) {
++            skip_cand_mv = 1;
++            break;
++          }
++        } else if (skip_fp_lvl >= 2) {
+           // Prunes the current start_mv candidate, if the absolute mv
+           // difference of both row and column are <= 1.
+           if (start_mv_row_diff <= 1 && start_mv_col_diff <= 1 &&
+@@ -243,7 +251,7 @@ void av1_single_motion_search(const AV1_COMP *const cpi, MACROBLOCK *x,
+             skip_cand_mv = 1;
+             break;
+           }
+-        } else if (cpi->sf.mv_sf.skip_fullpel_search_using_startmv_refmv >= 1) {
++        } else if (skip_fp_lvl >= 1) {
+           // Prunes the current start_mv candidate, if the sum of the absolute
+           // mv difference of row and column is <= 1.
+           if ((start_mv_row_diff + start_mv_col_diff <= 1) &&
+diff --git a/av1/encoder/speed_features.c b/av1/encoder/speed_features.c
+index a599ff5201..5e2e560dd9 100644
+--- a/av1/encoder/speed_features.c
++++ b/av1/encoder/speed_features.c
+@@ -941,6 +941,9 @@ static void set_good_speed_feature_framesize_dependent(
+   }
+ 
+   if (speed == 2) {
++    if (!boosted && !frame_is_intra_only(cm)) {
++      sf->mv_sf.skip_fullpel_search_using_startmv_refmv = 3;
++    }
+     const int low_q = get_mode_q_level(cpi) <= 96;
+     if (is_480p_or_larger && low_q && is_lf_frame && !frame_is_intra_only(cm)) {
+       sf->winner_mode_sf.enable_winner_mode_for_tx_size_srch = 1;
+diff --git a/av1/encoder/speed_features.h b/av1/encoder/speed_features.h
+index 4d14d01313..1ebe25718b 100644
+--- a/av1/encoder/speed_features.h
++++ b/av1/encoder/speed_features.h
+@@ -1088,6 +1088,8 @@ typedef struct MV_SPEED_FEATURES {
+   // positions.
+   // 2: Skips the full pixel search upto 8 neighbor full-pel start MV and ref MV
+   // positions.
++  // 3: Skips the full pixel search up to 4 neighbor full-pel start MV positions
++  // and 2 horizontal neighbor full-pel ref MV positions (row_diff == 0).
+   int skip_fullpel_search_using_startmv_refmv;
+ 
+   // Method to use for refining WARPED_CAUSAL motion vectors
+-- 
+2.98.0.rc2.307.g244b56dba8-goog
+
