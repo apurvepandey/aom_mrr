@@ -1,0 +1,174 @@
+From fe2bde70c326824f88439bc66168988d4cffe19b Mon Sep 17 00:00:00 2001
+From: Apurve Pandey <apurve@google.com>
+Date: Sun, 27 Dec 2026 10:17:55 +0000
+Subject: [PATCH] av1: Gate 2-neighbor speed-2 skip_fullpel_search on relative
+ DRL weight
+
+Add level 3 to skip_fullpel_search_using_startmv_refmv and enable it on
+non-boosted inter frames for GOOD mode speed 2 (leaving speeds <= 1,
+speeds >= 3, REALTIME, and ALLINTRA bit-exact unchanged).
+
+Level 3 combines the isotropic 2 nearest cardinal neighbors aligned with
+the 1/8-pel fractional remainder of the stacked ref MV with a relative DRL
+weight check for cross-DRL pruning (cur_weight * 2 < prev_weight), using
+only integer arithmetic with no extra av1_mv_bit_cost lookups.
+
+Local 2-pass GOOD speed-2 verification on a46f93a7a4 (x86_64 AVX2, 7
+clips x 2 disjoint 4-QP grids: [32,40,48,56] and [34,42,50,58]):
+- Combined 8-QP speedup: +2.07% total CPU (avg +1.50%)
+- Combined 8-QP PSNR-Avg BD-rate: -0.139% (median -0.064%)
+- Natural-5 PSNR-Avg BD-rate: -0.135% (P -0.110% / H -0.160%),
+  median -0.064%; screen PSNR-Avg -0.149%
+- Worst-clip PSNR-Y across all 14 curves: +0.169% (nat_360p P; 10/14
+  curves <= 0)
+- NA/NT tradeoff slope: -0.063
+- 100% aomdec decode pass (1T and 4T --row-mt=1); thread-safe.
+
+STATS_CHANGED
+---
+ av1/encoder/motion_search_facade.c | 69 ++++++++++++++++++++++++------
+ av1/encoder/speed_features.c       |  3 ++
+ av1/encoder/speed_features.h       |  3 ++
+ 3 files changed, 61 insertions(+), 14 deletions(-)
+
+diff --git a/av1/encoder/motion_search_facade.c b/av1/encoder/motion_search_facade.c
+index c501cdefab..5e7a5e51b6 100644
+--- a/av1/encoder/motion_search_facade.c
++++ b/av1/encoder/motion_search_facade.c
+@@ -197,23 +197,27 @@ void av1_single_motion_search(const AV1_COMP *const cpi, MACROBLOCK *x,
+   // TODO(any): Test the speed feature for OBMC_CAUSAL mode.
+   if (cpi->sf.mv_sf.skip_fullpel_search_using_startmv_refmv &&
+       mbmi->motion_mode == SIMPLE_TRANSLATION) {
++    const int skip_fp_lvl =
++        cpi->sf.mv_sf.skip_fullpel_search_using_startmv_refmv;
+     for (int cand_idx = 0; cand_idx < cand_cnt; cand_idx++) {
+       int_mv *fmv_cand = &cand[cand_idx].fmv;
+       int skip_cand_mv = 0;
+ 
+       // Check difference between mvs in the stack and candidate mv.
+       for (int stack_idx = 0; stack_idx < args->start_mv_cnt; stack_idx++) {
+-        uint8_t this_ref_mv_idx = args->ref_mv_idx_stack[stack_idx];
++        const uint8_t stack_ref_mv_idx = args->ref_mv_idx_stack[stack_idx];
++        uint8_t this_ref_mv_idx = stack_ref_mv_idx;
++        const int is_cross_drl = (stack_ref_mv_idx != mbmi->ref_mv_idx);
+         const int this_newmv_valid =
+             args->single_newmv_valid[this_ref_mv_idx][ref];
+ 
+-        if (!this_newmv_valid && this_ref_mv_idx != mbmi->ref_mv_idx) continue;
++        if (!this_newmv_valid && is_cross_drl) continue;
+ 
+         const FULLPEL_MV *fmv_stack = &args->start_mv_stack[stack_idx];
+-        const int start_mv_row_diff =
+-            abs(fmv_stack->row - fmv_cand->as_fullmv.row);
+-        const int start_mv_col_diff =
+-            abs(fmv_stack->col - fmv_cand->as_fullmv.col);
++        const int start_row_delta = fmv_cand->as_fullmv.row - fmv_stack->row;
++        const int start_col_delta = fmv_cand->as_fullmv.col - fmv_stack->col;
++        const int start_mv_row_diff = abs(start_row_delta);
++        const int start_mv_col_diff = abs(start_col_delta);
+ 
+         if (mbmi->mode == NEAR_NEWMV || mbmi->mode == NEW_NEARMV) {
+           assert(has_second_ref(mbmi));
+@@ -224,18 +228,55 @@ void av1_single_motion_search(const AV1_COMP *const cpi, MACROBLOCK *x,
+                                       &x->mbmi_ext)
+                 .as_mv;
+ 
+-        assert(IMPLIES(args->ref_mv_idx_stack[stack_idx] == mbmi->ref_mv_idx,
++        assert(IMPLIES(stack_ref_mv_idx == mbmi->ref_mv_idx,
+                        this_ref_mv.row == ref_mv.row));
+-        assert(IMPLIES(args->ref_mv_idx_stack[stack_idx] == mbmi->ref_mv_idx,
++        assert(IMPLIES(stack_ref_mv_idx == mbmi->ref_mv_idx,
+                        this_ref_mv.col == ref_mv.col));
+ 
+         const FULLPEL_MV this_fullpel_ref_mv = get_fullmv_from_mv(&this_ref_mv);
+-        const int ref_mv_row_diff =
+-            abs(this_fullpel_ref_mv.row - fullpel_ref_mv.row);
+-        const int ref_mv_col_diff =
+-            abs(this_fullpel_ref_mv.col - fullpel_ref_mv.col);
++        const int ref_row_delta = fullpel_ref_mv.row - this_fullpel_ref_mv.row;
++        const int ref_col_delta = fullpel_ref_mv.col - this_fullpel_ref_mv.col;
++        const int ref_mv_row_diff = abs(ref_row_delta);
++        const int ref_mv_col_diff = abs(ref_col_delta);
+ 
+-        if (cpi->sf.mv_sf.skip_fullpel_search_using_startmv_refmv >= 2) {
++        if (skip_fp_lvl == 3) {
++          if ((start_mv_row_diff + start_mv_col_diff <= 1) &&
++              (ref_mv_row_diff + ref_mv_col_diff <= 1)) {
++            const int rem_r = this_ref_mv.row - this_fullpel_ref_mv.row * 8;
++            const int rem_c = this_ref_mv.col - this_fullpel_ref_mv.col * 8;
++            const int ref_ok =
++                (ref_row_delta == 0 ||
++                 (ref_row_delta * rem_r >= 0 &&
++                  (rem_r != 0 || ref_row_delta > 0))) &&
++                (ref_col_delta == 0 ||
++                 (ref_col_delta * rem_c >= 0 &&
++                  (rem_c != 0 || ref_col_delta > 0)));
++            const int start_ok =
++                (start_row_delta == 0 ||
++                 (start_row_delta * rem_r >= 0 &&
++                  (rem_r != 0 || start_row_delta > 0))) &&
++                (start_col_delta == 0 ||
++                 (start_col_delta * rem_c >= 0 &&
++                  (rem_c != 0 || start_col_delta > 0)));
++            if (ref_ok && start_ok) {
++              int allow_prune = 1;
++              if (is_cross_drl && mode_info != NULL) {
++                const int8_t rft = av1_ref_frame_type(mbmi->ref_frame);
++                const int has_nearmv =
++                    have_nearmv_in_inter_mode(mbmi->mode) ? 1 : 0;
++                const int cur_wt =
++                    x->mbmi_ext.weight[rft][mbmi->ref_mv_idx + has_nearmv];
++                const int prev_wt =
++                    x->mbmi_ext.weight[rft][stack_ref_mv_idx + has_nearmv];
++                allow_prune = (cur_wt * 2 < prev_wt);
++              }
++              if (allow_prune) {
++                skip_cand_mv = 1;
++                break;
++              }
++            }
++          }
++        } else if (skip_fp_lvl >= 2) {
+           // Prunes the current start_mv candidate, if the absolute mv
+           // difference of both row and column are <= 1.
+           if (start_mv_row_diff <= 1 && start_mv_col_diff <= 1 &&
+@@ -243,7 +284,7 @@ void av1_single_motion_search(const AV1_COMP *const cpi, MACROBLOCK *x,
+             skip_cand_mv = 1;
+             break;
+           }
+-        } else if (cpi->sf.mv_sf.skip_fullpel_search_using_startmv_refmv >= 1) {
++        } else if (skip_fp_lvl >= 1) {
+           // Prunes the current start_mv candidate, if the sum of the absolute
+           // mv difference of row and column is <= 1.
+           if ((start_mv_row_diff + start_mv_col_diff <= 1) &&
+diff --git a/av1/encoder/speed_features.c b/av1/encoder/speed_features.c
+index a599ff5201..5e2e560dd9 100644
+--- a/av1/encoder/speed_features.c
++++ b/av1/encoder/speed_features.c
+@@ -941,6 +941,9 @@ static void set_good_speed_feature_framesize_dependent(
+   }
+ 
+   if (speed == 2) {
++    if (!boosted && !frame_is_intra_only(cm)) {
++      sf->mv_sf.skip_fullpel_search_using_startmv_refmv = 3;
++    }
+     const int low_q = get_mode_q_level(cpi) <= 96;
+     if (is_480p_or_larger && low_q && is_lf_frame && !frame_is_intra_only(cm)) {
+       sf->winner_mode_sf.enable_winner_mode_for_tx_size_srch = 1;
+diff --git a/av1/encoder/speed_features.h b/av1/encoder/speed_features.h
+index 4d14d01313..409c3d0387 100644
+--- a/av1/encoder/speed_features.h
++++ b/av1/encoder/speed_features.h
+@@ -1088,6 +1088,9 @@ typedef struct MV_SPEED_FEATURES {
+   // positions.
+   // 2: Skips the full pixel search upto 8 neighbor full-pel start MV and ref MV
+   // positions.
++  // 3: Skips the full pixel search up to the 2 nearest cardinal full-pel
++  // neighbors (within L1 <= 1) aligned with the 1/8-pel fractional remainder of
++  // the stacked ref MV, gated on cur_weight * 2 < prev_weight for cross-DRL.
+   int skip_fullpel_search_using_startmv_refmv;
+ 
+   // Method to use for refining WARPED_CAUSAL motion vectors
+-- 
+2.98.0.rc2.307.g244b56dba8-goog
+
