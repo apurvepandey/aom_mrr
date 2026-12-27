@@ -1,0 +1,36 @@
+From b47a31264b38ac0dab7e8aed8bb0b41a5217d438 Mon Sep 17 00:00:00 2001
+From: Apurve Pandey <apurve@google.com>
+Date: Sun, 27 Dec 2026 18:37:41 +0000
+Subject: [PATCH] av1: Set skip_newmv_in_drl=4 on LF frames at speed 2
+
+Enable skip_newmv_in_drl = 4 on leaf frames under GOOD mode speed == 2
+(leaving all other speeds unchanged).
+
+Local 2-pass GOOD speed-2 verification on a46f93a7a4 (7 clips x [32,40,48,56]):
+- Avg7 +1.35%, Tot7 +1.39%
+- PSNR-Y BDR -0.051%, PSNR-Avg BDR -0.021%, Nat5A +0.012%
+- Worst-Y +0.310% (nat_360p), Scr-Y -0.139%
+- Y/T -0.037, A/T -0.015
+
+STATS_CHANGED
+---
+ av1/encoder/speed_features.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/av1/encoder/speed_features.c b/av1/encoder/speed_features.c
+index a599ff5201..34c985526a 100644
+--- a/av1/encoder/speed_features.c
++++ b/av1/encoder/speed_features.c
+@@ -946,6 +946,9 @@ static void set_good_speed_feature_framesize_dependent(
+       sf->winner_mode_sf.enable_winner_mode_for_tx_size_srch = 1;
+       sf->tx_sf.tx_type_search.winner_mode_tx_type_pruning = 1;
+     }
++    if (is_lf_frame) {
++      sf->inter_sf.skip_newmv_in_drl = 4;
++    }
+   }
+ 
+   if (speed >= 3) {
+-- 
+2.98.0.rc2.307.g244b56dba8-goog
+

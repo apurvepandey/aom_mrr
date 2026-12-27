@@ -1,0 +1,59 @@
+From 737907b41214d8412e1c59e26174abb39548e8a7 Mon Sep 17 00:00:00 2001
+From: Apurve Pandey <apurve@google.com>
+Date: Sun, 27 Dec 2026 18:38:41 +0000
+Subject: [PATCH] av1: Combine 5 conservative speed-2 SF updates (Bundle B)
+
+Combines the 5 conservative GOOD-mode speed == 2 speed-feature updates
+rooted on a46f93a7a4 (reusing existing allow_screen_content_tools without
+shadowing; leaving all other speeds unchanged):
+1. Winner-mode tx size/type pruning on all >=480p non-intra LF frames
+2. less_rectangular_check_level = 2 on non-screen LF frames
+3. prune_tx_type_using_stats = 1 on non-screen >=480p LF frames
+4. skip_newmv_in_drl = 4 on LF frames
+5. prune_sgr_based_on_wiener = 2 & prune_wiener_based_on_src_var = 2 on
+   non-screen LF frames
+
+Local 2-pass GOOD speed-2 verification on a46f93a7a4 (7 clips x [32,40,48,56]):
+- 4-QP CPU speedup: Avg7 +2.99%, Tot7 +5.53%
+- Quiet ABBA (cq=43): 1T +3.34%/+4.52%, 4T +4.24%/+3.33%, 8T +5.75%/+4.84%
+- PSNR-Y BDR +0.069%, PSNR-Avg BDR +0.108%, Scr-Y -0.100%
+- Worst-Y +0.540% (tex_720p), Y/T +0.012, A/T +0.019
+
+STATS_CHANGED
+---
+ av1/encoder/speed_features.c | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/av1/encoder/speed_features.c b/av1/encoder/speed_features.c
+index a599ff5201..40e0fd7c6e 100644
+--- a/av1/encoder/speed_features.c
++++ b/av1/encoder/speed_features.c
+@@ -941,11 +941,23 @@ static void set_good_speed_feature_framesize_dependent(
+   }
+ 
+   if (speed == 2) {
+-    const int low_q = get_mode_q_level(cpi) <= 96;
+-    if (is_480p_or_larger && low_q && is_lf_frame && !frame_is_intra_only(cm)) {
++    if (is_480p_or_larger && is_lf_frame && !frame_is_intra_only(cm)) {
+       sf->winner_mode_sf.enable_winner_mode_for_tx_size_srch = 1;
+       sf->tx_sf.tx_type_search.winner_mode_tx_type_pruning = 1;
+     }
++    if (is_lf_frame && !allow_screen_content_tools) {
++      sf->part_sf.less_rectangular_check_level = 2;
++    }
++    if (is_480p_or_larger && is_lf_frame && !allow_screen_content_tools) {
++      sf->tx_sf.tx_type_search.prune_tx_type_using_stats = 1;
++    }
++    if (is_lf_frame) {
++      sf->inter_sf.skip_newmv_in_drl = 4;
++    }
++    if (is_lf_frame && !allow_screen_content_tools) {
++      sf->lpf_sf.prune_sgr_based_on_wiener = 2;
++      sf->lpf_sf.prune_wiener_based_on_src_var = 2;
++    }
+   }
+ 
+   if (speed >= 3) {
+-- 
+2.98.0.rc2.307.g244b56dba8-goog
+
