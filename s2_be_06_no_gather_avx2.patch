@@ -1,0 +1,218 @@
+From 679543820de1efa01caa36ea1c9e05c0045a2ac4 Mon Sep 17 00:00:00 2001
+From: Apurve Pandey <apurve@google.com>
+Date: Sun, 27 Dec 2026 18:35:18 +0000
+Subject: [PATCH] x86,avx2: Replace vpgatherdd with scalar loads in hot AVX2
+ paths
+
+Replace 8 vpgatherdd sites in selfguided_avx2.c, cost_avx2.c, and
+pyramid_me_avx2.c to avoid GDS/Downfall microcode stalls while remaining
+bit-exact.
+
+Standalone patch rooted on a46f93a7a4.
+Solo quiet-machine ABBA (GOOD speed 2, 1T, cq=43):
+- nat_360p +1.48%, scr_720p -0.17%, talk_720p +0.48% (avg +0.60%)
+- Bit-exact (0.000% BD-rate).
+---
+ av1/common/x86/selfguided_avx2.c  | 13 +++++-
+ av1/encoder/x86/cost_avx2.c       | 72 +++++++++++++++++++------------
+ av1/encoder/x86/pyramid_me_avx2.c | 16 ++++++-
+ 3 files changed, 69 insertions(+), 32 deletions(-)
+
+diff --git a/av1/common/x86/selfguided_avx2.c b/av1/common/x86/selfguided_avx2.c
+index b0e4db7fcc..3799f0e6ed 100644
+--- a/av1/common/x86/selfguided_avx2.c
++++ b/av1/common/x86/selfguided_avx2.c
+@@ -190,6 +190,15 @@ static __m256i round_for_shift(unsigned shift) {
+   return _mm256_set1_epi32((1 << shift) >> 1);
+ }
+ 
++static inline __m256i lookup_x_by_xplus1_avx2(__m256i z) {
++  int32_t zi[8];
++  _mm256_storeu_si256((__m256i *)zi, z);
++  return _mm256_setr_epi32(
++      av1_x_by_xplus1[zi[0]], av1_x_by_xplus1[zi[1]], av1_x_by_xplus1[zi[2]],
++      av1_x_by_xplus1[zi[3]], av1_x_by_xplus1[zi[4]], av1_x_by_xplus1[zi[5]],
++      av1_x_by_xplus1[zi[6]], av1_x_by_xplus1[zi[7]]);
++}
++
+ static __m256i compute_p(__m256i sum1, __m256i sum2, int bit_depth, int n) {
+   __m256i an, bb;
+   if (bit_depth > 8) {
+@@ -262,7 +271,7 @@ static void calc_ab(int32_t *A, int32_t *B, const int32_t *C, const int32_t *D,
+                             SGRPROJ_MTABLE_BITS),
+           _mm256_set1_epi32(255));
+ 
+-      const __m256i a_res = _mm256_i32gather_epi32(av1_x_by_xplus1, z, 4);
++      const __m256i a_res = lookup_x_by_xplus1_avx2(z);
+ 
+       yy_storeu_256(A + i * buf_stride + j, a_res);
+ 
+@@ -399,7 +408,7 @@ static void calc_ab_fast(int32_t *A, int32_t *B, const int32_t *C,
+                             SGRPROJ_MTABLE_BITS),
+           _mm256_set1_epi32(255));
+ 
+-      const __m256i a_res = _mm256_i32gather_epi32(av1_x_by_xplus1, z, 4);
++      const __m256i a_res = lookup_x_by_xplus1_avx2(z);
+ 
+       yy_storeu_256(A + i * buf_stride + j, a_res);
+ 
+diff --git a/av1/encoder/x86/cost_avx2.c b/av1/encoder/x86/cost_avx2.c
+index 6cd430005d..297c693967 100644
+--- a/av1/encoder/x86/cost_avx2.c
++++ b/av1/encoder/x86/cost_avx2.c
+@@ -43,23 +43,43 @@ static inline __m256i cost_symbol_x8(__m256i p15) {
+   __m256i idx =
+       _mm256_srli_epi32(_mm256_add_epi32(mant, _mm256_set1_epi32(32768)), 16);
+   idx = _mm256_min_epi32(idx, _mm256_set1_epi32(127));
+-  // 16-bit table read via 32-bit gather; mask off the adjacent entry (idx + 1
+-  // is at most 128, which is inside the 129-entry table).
+-  __m256i tbl = _mm256_i32gather_epi32((const int *)av1_prob_cost, idx, 2);
+-  tbl = _mm256_and_si256(tbl, _mm256_set1_epi32(0xFFFF));
++  // Scalar L1 lookups into the 256-byte av1_prob_cost table avoid vpgatherdd,
++  // which incurs heavy microcode serialization penalties on modern Intel Xeons.
++  int32_t id[8];
++  _mm256_storeu_si256((__m256i *)id, idx);
++  const __m256i tbl = _mm256_setr_epi32(
++      av1_prob_cost[id[0]], av1_prob_cost[id[1]], av1_prob_cost[id[2]],
++      av1_prob_cost[id[3]], av1_prob_cost[id[4]], av1_prob_cost[id[5]],
++      av1_prob_cost[id[6]], av1_prob_cost[id[7]]);
+   const __m256i lit = _mm256_slli_epi32(shift, AV1_PROB_COST_SHIFT);
+   return _mm256_add_epi32(tbl, lit);
+ }
+ 
+-// Fills the N=4 costs of 8 CDFs starting at cdf; lane holds their offsets.
++static inline int32_t load_u16_pair_as_i32(const uint16_t *p) {
++  int32_t v;
++  memcpy(&v, p, sizeof(v));
++  return v;
++}
++
++// Fills the N=4 costs of 8 CDFs starting at cdf with stride s.
+ static inline void cost_tokens_cdf4_x8(int *costs, int costs_stride,
+-                                       const uint16_t *cdf, __m256i lane) {
++                                       const uint16_t *cdf, int s) {
+   const __m256i mask16 = _mm256_set1_epi32(0xFFFF);
+   const __m256i top = _mm256_set1_epi32(CDF_PROB_TOP);
+-  // Gather {c0,c1} and {c2,c3} pairs (16-bit values packed in 32-bit lanes).
+-  const __m256i g01 = _mm256_i32gather_epi32((const int *)cdf, lane, 2);
+-  const __m256i g23 = _mm256_i32gather_epi32(
+-      (const int *)cdf, _mm256_add_epi32(lane, _mm256_set1_epi32(2)), 2);
++  const __m256i g01 = _mm256_setr_epi32(
++      load_u16_pair_as_i32(cdf + 0 * s), load_u16_pair_as_i32(cdf + 1 * s),
++      load_u16_pair_as_i32(cdf + 2 * s), load_u16_pair_as_i32(cdf + 3 * s),
++      load_u16_pair_as_i32(cdf + 4 * s), load_u16_pair_as_i32(cdf + 5 * s),
++      load_u16_pair_as_i32(cdf + 6 * s), load_u16_pair_as_i32(cdf + 7 * s));
++  const __m256i g23 = _mm256_setr_epi32(
++      load_u16_pair_as_i32(cdf + 0 * s + 2),
++      load_u16_pair_as_i32(cdf + 1 * s + 2),
++      load_u16_pair_as_i32(cdf + 2 * s + 2),
++      load_u16_pair_as_i32(cdf + 3 * s + 2),
++      load_u16_pair_as_i32(cdf + 4 * s + 2),
++      load_u16_pair_as_i32(cdf + 5 * s + 2),
++      load_u16_pair_as_i32(cdf + 6 * s + 2),
++      load_u16_pair_as_i32(cdf + 7 * s + 2));
+   // ICDF(x) = CDF_PROB_TOP - x; p15[i] = ICDF[i] - ICDF[i-1], ICDF[-1] = 0.
+   const __m256i i0 = _mm256_sub_epi32(top, _mm256_and_si256(g01, mask16));
+   const __m256i i1 = _mm256_sub_epi32(top, _mm256_srli_epi32(g01, 16));
+@@ -108,8 +128,11 @@ static inline __m128i cost_symbol_x4(__m128i p15) {
+   const __m128i mant = _mm_and_si128(u, _mm_set1_epi32(0x7FFFFF));
+   __m128i idx = _mm_srli_epi32(_mm_add_epi32(mant, _mm_set1_epi32(32768)), 16);
+   idx = _mm_min_epi32(idx, _mm_set1_epi32(127));
+-  __m128i tbl = _mm_i32gather_epi32((const int *)av1_prob_cost, idx, 2);
+-  tbl = _mm_and_si128(tbl, _mm_set1_epi32(0xFFFF));
++  int32_t id[4];
++  _mm_storeu_si128((__m128i *)id, idx);
++  const __m128i tbl =
++      _mm_setr_epi32(av1_prob_cost[id[0]], av1_prob_cost[id[1]],
++                     av1_prob_cost[id[2]], av1_prob_cost[id[3]]);
+   const __m128i lit = _mm_slli_epi32(shift, AV1_PROB_COST_SHIFT);
+   return _mm_add_epi32(tbl, lit);
+ }
+@@ -219,16 +242,13 @@ void av1_cost_tokens_from_cdf_4_batch_avx2(int *costs, int costs_stride,
+   int c = 0;
+   if (n >= 8) {
+     const int s = cdf_stride;
+-    // Per-lane element offset of the 8 CDFs processed together.
+-    const __m256i lane =
+-        _mm256_setr_epi32(0, s, 2 * s, 3 * s, 4 * s, 5 * s, 6 * s, 7 * s);
+     for (; c + 8 <= n; c += 8)
+       cost_tokens_cdf4_x8(costs + c * costs_stride, costs_stride, cdf + c * s,
+-                          lane);
++                          s);
+     if (n - c >= MIN_OVERLAP_TAIL) {
+       // Redoes the last 8 contexts; the overlapping ones get identical values.
+       cost_tokens_cdf4_x8(costs + (n - 8) * costs_stride, costs_stride,
+-                          cdf + (n - 8) * s, lane);
++                          cdf + (n - 8) * s, s);
+       return;
+     }
+   }
+@@ -275,14 +295,13 @@ static inline __m256i cost_4_cdf2_avx2(const uint16_t *p, int cdf_stride) {
+   return cost_symbol_x8(v);
+ }
+ 
+-// Fills the N=2 costs of 8 CDFs starting at cdf; lane holds their offsets.
++// Fills the N=2 costs of 8 CDFs starting at cdf with stride s.
+ static inline void cost_tokens_cdf2_x8(int *costs, int costs_stride,
+-                                       const uint16_t *cdf, __m256i lane) {
++                                       const uint16_t *cdf, int s) {
+   const __m256i top = _mm256_set1_epi32(CDF_PROB_TOP);
+-  // Only cdf[0] is needed for a 2-symbol CDF; the 32-bit read's high half is
+-  // the terminator and is masked away.
+-  const __m256i g = _mm256_i32gather_epi32((const int *)cdf, lane, 2);
+-  const __m256i c0 = _mm256_and_si256(g, _mm256_set1_epi32(0xFFFF));
++  const __m256i c0 =
++      _mm256_setr_epi32(cdf[0 * s], cdf[1 * s], cdf[2 * s], cdf[3 * s],
++                        cdf[4 * s], cdf[5 * s], cdf[6 * s], cdf[7 * s]);
+   // p15[0] = ICDF[0] = CDF_PROB_TOP - cdf[0]; p15[1] = cdf[0].
+   const __m256i r0 = cost_symbol_x8(_mm256_sub_epi32(top, c0));
+   const __m256i r1 = cost_symbol_x8(c0);
+@@ -322,16 +341,13 @@ void av1_cost_tokens_from_cdf_2_batch_avx2(int *costs, int costs_stride,
+   int c = 0;
+   if (n >= 8) {
+     const int s = cdf_stride;
+-    // Per-lane element offset of the 8 CDFs processed together.
+-    const __m256i lane =
+-        _mm256_setr_epi32(0, s, 2 * s, 3 * s, 4 * s, 5 * s, 6 * s, 7 * s);
+     for (; c + 8 <= n; c += 8)
+       cost_tokens_cdf2_x8(costs + c * costs_stride, costs_stride, cdf + c * s,
+-                          lane);
++                          s);
+     if (n - c >= MIN_OVERLAP_TAIL) {
+       // Redoes the last 8 contexts; the overlapping ones get identical values.
+       cost_tokens_cdf2_x8(costs + (n - 8) * costs_stride, costs_stride,
+-                          cdf + (n - 8) * s, lane);
++                          cdf + (n - 8) * s, s);
+       return;
+     }
+   }
+diff --git a/av1/encoder/x86/pyramid_me_avx2.c b/av1/encoder/x86/pyramid_me_avx2.c
+index 521b616c5c..5333475a0e 100644
+--- a/av1/encoder/x86/pyramid_me_avx2.c
++++ b/av1/encoder/x86/pyramid_me_avx2.c
+@@ -96,8 +96,20 @@ pme_row_col_costs_avx2(const PmeMvCost *mv_cost, const PmeRowCost *pme_row,
+       _mm256_add_epi32(
+           _mm256_set1_epi32(col0 - mv_cost->params.full_ref_mv.col), lane),
+       3);
+-  const __m256i col_rate = _mm256_mask_i32gather_epi32(
+-      _mm256_setzero_si256(), mv_cost->params.mvcost[1], dcol, valid, 4);
++  const int base_dcol = (col0 - mv_cost->params.full_ref_mv.col) * 8;
++  const int *const mc = mv_cost->params.mvcost[1] + base_dcol;
++  const int vmask = _mm256_movemask_ps(_mm256_castsi256_ps(valid));
++  __m256i col_rate;
++  if (vmask == 0xFF) {
++    col_rate = _mm256_setr_epi32(mc[0], mc[8], mc[16], mc[24], mc[32], mc[40],
++                                 mc[48], mc[56]);
++  } else {
++    col_rate = _mm256_setr_epi32(
++        (vmask & 1) ? mc[0] : 0, (vmask & 2) ? mc[8] : 0,
++        (vmask & 4) ? mc[16] : 0, (vmask & 8) ? mc[24] : 0,
++        (vmask & 16) ? mc[32] : 0, (vmask & 32) ? mc[40] : 0,
++        (vmask & 64) ? mc[48] : 0, (vmask & 128) ? mc[56] : 0);
++  }
+   const __m256i joint =
+       _mm256_blendv_epi8(_mm256_set1_epi32(pme_row->joint_cnz),
+                          _mm256_set1_epi32(pme_row->joint_c0),
+-- 
+2.98.0.rc2.307.g244b56dba8-goog
+

@@ -1,0 +1,1050 @@
+From 637961f5edf2bd268df409e2466d899041225622 Mon Sep 17 00:00:00 2001
+From: Apurve Pandey <apurve@google.com>
+Date: Sun, 27 Dec 2026 18:33:39 +0000
+Subject: [PATCH] x86,avx2: Add AVX2 cached SGR search stats and projection
+ params
+
+Add bit-exact AVX2 specializations for av1_sgr_prepare_search_stats and
+av1_sgr_filter_and_proj_params_cached in pickrst_avx2.c.
+
+Standalone patch rooted on a46f93a7a4.
+Solo quiet-machine ABBA (GOOD speed 2, 1T, cq=43):
+- nat_360p +2.11%, scr_720p +2.26%, talk_720p +0.32% (avg +1.56%)
+- Callgrind Ir delta (nat_360p 17f): -0.616%
+- Bit-exact (0.000% BD-rate).
+---
+ av1/common/av1_rtcd_defs.pl    |    2 +
+ av1/encoder/x86/pickrst_avx2.c | 1006 ++++++++++++++++++++++++++++++++
+ 2 files changed, 1008 insertions(+)
+
+diff --git a/av1/common/av1_rtcd_defs.pl b/av1/common/av1_rtcd_defs.pl
+index e7a98f91b5..a77510b5b0 100644
+--- a/av1/common/av1_rtcd_defs.pl
++++ b/av1/common/av1_rtcd_defs.pl
+@@ -589,7 +589,9 @@ if (aom_config("CONFIG_AV1_ENCODER") eq "yes") {
+     add_proto qw/int64_t av1_lowbd_finer_search_pixel_proj_error/, "const uint8_t *src8, int width, int height, int src_stride, const uint8_t *dat8, int dat_stride, int32_t *flt0, int flt0_stride, int32_t *flt1, int flt1_stride, int start_step, int *xqd, const sgr_params_type *params";
+     specialize qw/av1_lowbd_finer_search_pixel_proj_error neon/;
+     add_proto qw/int av1_sgr_prepare_search_stats/, "const uint8_t *dgd8, int width, int height, int dgd_stride, int bit_depth, int highbd, void *buf, size_t buf_size, struct SgrSearchStats *stats";
++    specialize qw/av1_sgr_prepare_search_stats avx2/;
+     add_proto qw/int av1_sgr_filter_and_proj_params_cached/, "const struct SgrSearchStats *stats, const uint8_t *dgd8, int dgd_stride, const uint8_t *src8, int src_stride, int32_t *flt0, int32_t *flt1, int flt_stride, int sgr_params_idx, int highbd, int64_t H[2][2], int64_t C[2]";
++    specialize qw/av1_sgr_filter_and_proj_params_cached avx2/;
+ 
+     if (aom_config("CONFIG_AV1_HIGHBITDEPTH") eq "yes") {
+       add_proto qw/void av1_calc_proj_params_high_bd/, "const uint8_t *src8, int width, int height, int src_stride, const uint8_t *dat8, int dat_stride, int32_t *flt0, int flt0_stride, int32_t *flt1, int flt1_stride, int64_t H[2][2], int64_t C[2], const sgr_params_type *params";
+diff --git a/av1/encoder/x86/pickrst_avx2.c b/av1/encoder/x86/pickrst_avx2.c
+index ca77bf6c80..ff8307986e 100644
+--- a/av1/encoder/x86/pickrst_avx2.c
++++ b/av1/encoder/x86/pickrst_avx2.c
+@@ -3202,3 +3202,1009 @@ int64_t av1_highbd_pixel_proj_error_avx2(
+   return err;
+ }
+ #endif  // CONFIG_AV1_HIGHBITDEPTH
++
++////////////////////////////////////////////////////////////////////////////////
++// Cross-ep SGR Boxsum Cache (AVX2): av1_sgr_prepare_search_stats_avx2 &
++// av1_sgr_filter_and_proj_params_cached_avx2
++////////////////////////////////////////////////////////////////////////////////
++
++static inline __m256i sgr_compute_p_avx2(__m256i sum1, __m256i sum2,
++                                         int bit_depth, int n) {
++  __m256i an, bb;
++  if (bit_depth > 8) {
++    const int sh_b = bit_depth - 8;
++    const int sh_a = 2 * sh_b;
++    const __m256i rnd_a = _mm256_set1_epi32(1 << (sh_a - 1));
++    const __m256i rnd_b = _mm256_set1_epi32(1 << (sh_b - 1));
++    const __m128i vsh_a = _mm_cvtsi32_si128(sh_a);
++    const __m128i vsh_b = _mm_cvtsi32_si128(sh_b);
++    const __m256i a = _mm256_srl_epi32(_mm256_add_epi32(sum2, rnd_a), vsh_a);
++    const __m256i b = _mm256_srl_epi32(_mm256_add_epi32(sum1, rnd_b), vsh_b);
++    bb = _mm256_madd_epi16(b, b);
++    if (n == 9) {
++      an = _mm256_add_epi32(_mm256_slli_epi32(a, 3), a);
++    } else {
++      an = _mm256_mullo_epi32(a, _mm256_set1_epi32(n));
++    }
++  } else {
++    bb = _mm256_madd_epi16(sum1, sum1);
++    if (n == 9) {
++      an = _mm256_add_epi32(_mm256_slli_epi32(sum2, 3), sum2);
++    } else {
++      an = _mm256_mullo_epi32(sum2, _mm256_set1_epi32(n));
++    }
++  }
++  return _mm256_sub_epi32(_mm256_max_epu32(an, bb), bb);
++}
++
++int av1_sgr_prepare_search_stats_avx2(const uint8_t *dgd8, int width,
++                                      int height, int dgd_stride, int bit_depth,
++                                      int highbd, void *buf, size_t buf_size,
++                                      SgrSearchStats *stats) {
++#if !CONFIG_AV1_HIGHBITDEPTH
++  if (highbd) return -1;
++#endif
++  if (dgd8 == NULL || dgd_stride < width || (bit_depth > 8 && !highbd) ||
++      av1_sgr_init_search_stats_ptrs(width, height, bit_depth, buf, buf_size,
++                                     stats) != 0) {
++    return -1;
++  }
++
++  uint16_t *row_d = NULL;
++  int32_t *row_d2 = NULL;
++  uint16_t *h1_d[3];
++  uint16_t *h2_d[5];
++  int32_t *h1_d2[3];
++  int32_t *h2_d2[5];
++  av1_sgr_unpack_prep_scratch(stats, &row_d, &row_d2, h1_d, h2_d, h1_d2, h2_d2,
++                              NULL);
++
++  const int cols = width + 2;
++  const int stride = stats->stride;
++  const int y_max = 2 * stats->r0_rows - 1;
++  const int load_len = width + 6;
++  const __m256i zero = _mm256_setzero_si256();
++#if CONFIG_AV1_HIGHBITDEPTH
++  const uint16_t *const dgd16 = highbd ? CONVERT_TO_SHORTPTR(dgd8) : NULL;
++#endif
++
++  for (int y = -3; y <= y_max; ++y) {
++    int k = 0;
++#if CONFIG_AV1_HIGHBITDEPTH
++    if (highbd) {
++      const uint16_t *const src_row = dgd16 + (ptrdiff_t)y * dgd_stride - 3;
++      for (; k + 8 <= load_len; k += 8) {
++        const __m128i raw16 = _mm_loadu_si128((const __m128i *)(src_row + k));
++        _mm_storeu_si128((__m128i *)(row_d + k - 2), raw16);
++        const __m256i v32 = _mm256_cvtepu16_epi32(raw16);
++        _mm256_storeu_si256((__m256i *)(row_d2 + k - 2),
++                            _mm256_madd_epi16(v32, v32));
++      }
++      for (; k < load_len; ++k) {
++        const uint16_t v = src_row[k];
++        row_d[k - 2] = v;
++        row_d2[k - 2] = (int32_t)v * v;
++      }
++    } else {
++      const uint8_t *const src_row = dgd8 + (ptrdiff_t)y * dgd_stride - 3;
++      for (; k + 16 <= load_len; k += 16) {
++        const __m128i raw = _mm_loadu_si128((const __m128i *)(src_row + k));
++        _mm256_storeu_si256((__m256i *)(row_d + k - 2),
++                            _mm256_cvtepu8_epi16(raw));
++        const __m256i lo32 = _mm256_cvtepu8_epi32(raw);
++        const __m256i hi32 = _mm256_cvtepu8_epi32(_mm_srli_si128(raw, 8));
++        _mm256_storeu_si256((__m256i *)(row_d2 + k - 2),
++                            _mm256_madd_epi16(lo32, lo32));
++        _mm256_storeu_si256((__m256i *)(row_d2 + k + 6),
++                            _mm256_madd_epi16(hi32, hi32));
++      }
++      for (; k < load_len; ++k) {
++        const uint16_t v = src_row[k];
++        row_d[k - 2] = v;
++        row_d2[k - 2] = (int32_t)v * v;
++      }
++    }
++#else
++    const uint8_t *const src_row = dgd8 + (ptrdiff_t)y * dgd_stride - 3;
++    for (; k + 16 <= load_len; k += 16) {
++      const __m128i raw = _mm_loadu_si128((const __m128i *)(src_row + k));
++      _mm256_storeu_si256((__m256i *)(row_d + k - 2),
++                          _mm256_cvtepu8_epi16(raw));
++      const __m256i lo32 = _mm256_cvtepu8_epi32(raw);
++      const __m256i hi32 = _mm256_cvtepu8_epi32(_mm_srli_si128(raw, 8));
++      _mm256_storeu_si256((__m256i *)(row_d2 + k - 2),
++                          _mm256_madd_epi16(lo32, lo32));
++      _mm256_storeu_si256((__m256i *)(row_d2 + k + 6),
++                          _mm256_madd_epi16(hi32, hi32));
++    }
++    for (; k < load_len; ++k) {
++      const uint16_t v = src_row[k];
++      row_d[k - 2] = v;
++      row_d2[k - 2] = (int32_t)v * v;
++    }
++#endif
++    // Zero right pad so SIMD horizontal sums stay initialized within tmp_stride
++    _mm256_storeu_si256((__m256i *)(row_d + width + 4), zero);
++    _mm256_storeu_si256((__m256i *)(row_d2 + width + 4), zero);
++    _mm256_storeu_si256((__m256i *)(row_d2 + width + 12), zero);
++
++    uint16_t *const tmp_d = h2_d[0];
++    h2_d[0] = h2_d[1];
++    h2_d[1] = h2_d[2];
++    h2_d[2] = h2_d[3];
++    h2_d[3] = h2_d[4];
++    h2_d[4] = tmp_d;
++
++    int32_t *const tmp_d2 = h2_d2[0];
++    h2_d2[0] = h2_d2[1];
++    h2_d2[1] = h2_d2[2];
++    h2_d2[2] = h2_d2[3];
++    h2_d2[3] = h2_d2[4];
++    h2_d2[4] = tmp_d2;
++
++    const bool need_r1 = (y >= -2 && y <= height + 1);
++    if (need_r1) {
++      uint16_t *const tmp1_d = h1_d[0];
++      h1_d[0] = h1_d[1];
++      h1_d[1] = h1_d[2];
++      h1_d[2] = tmp1_d;
++
++      int32_t *const tmp1_d2 = h1_d2[0];
++      h1_d2[0] = h1_d2[1];
++      h1_d2[1] = h1_d2[2];
++      h1_d2[2] = tmp1_d2;
++
++      for (int c = 0; c < cols; c += 16) {
++        const __m256i vm2 = _mm256_loadu_si256((const __m256i *)(row_d + c - 2));
++        const __m256i vm1 = _mm256_loadu_si256((const __m256i *)(row_d + c - 1));
++        const __m256i v0 = _mm256_loadu_si256((const __m256i *)(row_d + c));
++        const __m256i vp1 = _mm256_loadu_si256((const __m256i *)(row_d + c + 1));
++        const __m256i vp2 = _mm256_loadu_si256((const __m256i *)(row_d + c + 2));
++        const __m256i s1 = _mm256_add_epi16(_mm256_add_epi16(vm1, v0), vp1);
++        const __m256i s2 = _mm256_add_epi16(_mm256_add_epi16(s1, vm2), vp2);
++        _mm256_storeu_si256((__m256i *)(h1_d[2] + c), s1);
++        _mm256_storeu_si256((__m256i *)(h2_d[4] + c), s2);
++      }
++      for (int c = 0; c < cols; c += 8) {
++        const __m256i dm2 =
++            _mm256_loadu_si256((const __m256i *)(row_d2 + c - 2));
++        const __m256i dm1 =
++            _mm256_loadu_si256((const __m256i *)(row_d2 + c - 1));
++        const __m256i d0 = _mm256_loadu_si256((const __m256i *)(row_d2 + c));
++        const __m256i dp1 =
++            _mm256_loadu_si256((const __m256i *)(row_d2 + c + 1));
++        const __m256i dp2 =
++            _mm256_loadu_si256((const __m256i *)(row_d2 + c + 2));
++        const __m256i s1 = _mm256_add_epi32(_mm256_add_epi32(dm1, d0), dp1);
++        const __m256i s2 = _mm256_add_epi32(_mm256_add_epi32(s1, dm2), dp2);
++        _mm256_storeu_si256((__m256i *)(h1_d2[2] + c), s1);
++        _mm256_storeu_si256((__m256i *)(h2_d2[4] + c), s2);
++      }
++    } else {
++      for (int c = 0; c < cols; c += 16) {
++        const __m256i vm2 = _mm256_loadu_si256((const __m256i *)(row_d + c - 2));
++        const __m256i vm1 = _mm256_loadu_si256((const __m256i *)(row_d + c - 1));
++        const __m256i v0 = _mm256_loadu_si256((const __m256i *)(row_d + c));
++        const __m256i vp1 = _mm256_loadu_si256((const __m256i *)(row_d + c + 1));
++        const __m256i vp2 = _mm256_loadu_si256((const __m256i *)(row_d + c + 2));
++        const __m256i s2 = _mm256_add_epi16(
++            _mm256_add_epi16(_mm256_add_epi16(vm2, vm1), v0),
++            _mm256_add_epi16(vp1, vp2));
++        _mm256_storeu_si256((__m256i *)(h2_d[4] + c), s2);
++      }
++      for (int c = 0; c < cols; c += 8) {
++        const __m256i dm2 =
++            _mm256_loadu_si256((const __m256i *)(row_d2 + c - 2));
++        const __m256i dm1 =
++            _mm256_loadu_si256((const __m256i *)(row_d2 + c - 1));
++        const __m256i d0 = _mm256_loadu_si256((const __m256i *)(row_d2 + c));
++        const __m256i dp1 =
++            _mm256_loadu_si256((const __m256i *)(row_d2 + c + 1));
++        const __m256i dp2 =
++            _mm256_loadu_si256((const __m256i *)(row_d2 + c + 2));
++        const __m256i s2 = _mm256_add_epi32(
++            _mm256_add_epi32(_mm256_add_epi32(dm2, dm1), d0),
++            _mm256_add_epi32(dp1, dp2));
++        _mm256_storeu_si256((__m256i *)(h2_d2[4] + c), s2);
++      }
++    }
++
++    if (y >= 0 && y <= height + 1) {
++      uint32_t *const p_row = stats->p_r1 + (ptrdiff_t)y * stride;
++      uint16_t *const s1_row = stats->sum1_r1 + (ptrdiff_t)y * stride;
++      for (int c = 0; c < cols; c += 8) {
++        const __m128i u0 = _mm_loadu_si128((const __m128i *)(h1_d[0] + c));
++        const __m128i u1 = _mm_loadu_si128((const __m128i *)(h1_d[1] + c));
++        const __m128i u2 = _mm_loadu_si128((const __m128i *)(h1_d[2] + c));
++        const __m128i sum1_16 = _mm_add_epi16(_mm_add_epi16(u0, u1), u2);
++        const __m256i sum1 = _mm256_cvtepu16_epi32(sum1_16);
++        const __m256i sum2 = _mm256_add_epi32(
++            _mm256_add_epi32(
++                _mm256_loadu_si256((const __m256i *)(h1_d2[0] + c)),
++                _mm256_loadu_si256((const __m256i *)(h1_d2[1] + c))),
++            _mm256_loadu_si256((const __m256i *)(h1_d2[2] + c)));
++        const __m256i p = sgr_compute_p_avx2(sum1, sum2, bit_depth, 9);
++        _mm256_storeu_si256((__m256i *)(p_row + c), p);
++        _mm_storeu_si128((__m128i *)(s1_row + c), sum1_16);
++      }
++      for (int c = cols; c < stride; ++c) {
++        p_row[c] = 0;
++        s1_row[c] = 0;
++      }
++    }
++
++    if (y >= 1 && (y & 1) == 1) {
++      const int r0_row = (y - 1) >> 1;
++      uint32_t *const p_row = stats->p_r0 + (ptrdiff_t)r0_row * stride;
++      if (bit_depth > 10) {
++        int32_t *const s1_row =
++            (int32_t *)stats->sum1_r0 + (ptrdiff_t)r0_row * stride;
++        for (int c = 0; c < cols; c += 8) {
++          const __m256i d0 =
++              _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(h2_d[0] + c)));
++          const __m256i d1 =
++              _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(h2_d[1] + c)));
++          const __m256i d2 =
++              _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(h2_d[2] + c)));
++          const __m256i d3 =
++              _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(h2_d[3] + c)));
++          const __m256i d4 =
++              _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(h2_d[4] + c)));
++          const __m256i sum1 = _mm256_add_epi32(
++              _mm256_add_epi32(_mm256_add_epi32(d0, d1), d2),
++              _mm256_add_epi32(d3, d4));
++          const __m256i sum2 = _mm256_add_epi32(
++              _mm256_add_epi32(
++                  _mm256_add_epi32(
++                      _mm256_loadu_si256((const __m256i *)(h2_d2[0] + c)),
++                      _mm256_loadu_si256((const __m256i *)(h2_d2[1] + c))),
++                  _mm256_loadu_si256((const __m256i *)(h2_d2[2] + c))),
++              _mm256_add_epi32(
++                  _mm256_loadu_si256((const __m256i *)(h2_d2[3] + c)),
++                  _mm256_loadu_si256((const __m256i *)(h2_d2[4] + c))));
++          const __m256i p = sgr_compute_p_avx2(sum1, sum2, bit_depth, 25);
++          _mm256_storeu_si256((__m256i *)(p_row + c), p);
++          _mm256_storeu_si256((__m256i *)(s1_row + c), sum1);
++        }
++        for (int c = cols; c < stride; ++c) {
++          p_row[c] = 0;
++          s1_row[c] = 0;
++        }
++      } else {
++        uint16_t *const s1_row =
++            (uint16_t *)stats->sum1_r0 + (ptrdiff_t)r0_row * stride;
++        for (int c = 0; c < cols; c += 8) {
++          const __m128i u0 = _mm_loadu_si128((const __m128i *)(h2_d[0] + c));
++          const __m128i u1 = _mm_loadu_si128((const __m128i *)(h2_d[1] + c));
++          const __m128i u2 = _mm_loadu_si128((const __m128i *)(h2_d[2] + c));
++          const __m128i u3 = _mm_loadu_si128((const __m128i *)(h2_d[3] + c));
++          const __m128i u4 = _mm_loadu_si128((const __m128i *)(h2_d[4] + c));
++          const __m128i sum1_16 =
++              _mm_add_epi16(_mm_add_epi16(_mm_add_epi16(u0, u1), u2),
++                            _mm_add_epi16(u3, u4));
++          const __m256i sum1 = _mm256_cvtepu16_epi32(sum1_16);
++          const __m256i sum2 = _mm256_add_epi32(
++              _mm256_add_epi32(
++                  _mm256_add_epi32(
++                      _mm256_loadu_si256((const __m256i *)(h2_d2[0] + c)),
++                      _mm256_loadu_si256((const __m256i *)(h2_d2[1] + c))),
++                  _mm256_loadu_si256((const __m256i *)(h2_d2[2] + c))),
++              _mm256_add_epi32(
++                  _mm256_loadu_si256((const __m256i *)(h2_d2[3] + c)),
++                  _mm256_loadu_si256((const __m256i *)(h2_d2[4] + c))));
++          const __m256i p = sgr_compute_p_avx2(sum1, sum2, bit_depth, 25);
++          _mm256_storeu_si256((__m256i *)(p_row + c), p);
++          _mm_storeu_si128((__m128i *)(s1_row + c), sum1_16);
++        }
++        for (int c = cols; c < stride; ++c) {
++          p_row[c] = 0;
++          s1_row[c] = 0;
++        }
++      }
++    }
++  }
++  return 0;
++}
++
++// Scalar L1 table lookup for av1_x_by_xplus1[z] (z in [0, 255]).
++// Avoids vpgatherdd which suffers severe microcode serialization penalties
++// (GDS/Downfall mitigation) on Intel Xeon CPUs (~2.4x vs baseline AVX2).
++static inline __m256i sgr_lookup_a_avx2(__m256i vz) {
++  DECLARE_ALIGNED(32, uint32_t, z[8]);
++  _mm256_store_si256((__m256i *)z, vz);
++  return _mm256_setr_epi32(
++      av1_x_by_xplus1[z[0]], av1_x_by_xplus1[z[1]], av1_x_by_xplus1[z[2]],
++      av1_x_by_xplus1[z[3]], av1_x_by_xplus1[z[4]], av1_x_by_xplus1[z[5]],
++      av1_x_by_xplus1[z[6]], av1_x_by_xplus1[z[7]]);
++}
++
++static inline void sgr_calc_ab_r0_row_avx2(const SgrSearchStats *stats,
++                                           int r0_row, int x0, int cols_ab,
++                                           uint32_t s, int32_t *a_out,
++                                           int32_t *b_out) {
++  const ptrdiff_t off = (ptrdiff_t)r0_row * stats->stride + x0;
++  const uint32_t *const p_row = stats->p_r0 + off;
++  const __m256i vs = _mm256_set1_epi32((int)s);
++  const __m256i vrnd_z = _mm256_set1_epi32(1 << (SGRPROJ_MTABLE_BITS - 1));
++  const __m256i vrnd_b = _mm256_set1_epi32(1 << (SGRPROJ_RECIP_BITS - 1));
++  const __m256i v255 = _mm256_set1_epi32(255);
++  const __m256i vsgr = _mm256_set1_epi32(SGRPROJ_SGR);
++  const __m256i vone_n = _mm256_set1_epi32(av1_one_by_x[24]);
++
++  if (stats->bit_depth > 10) {
++    const int32_t *const s1_row = (const int32_t *)stats->sum1_r0 + off;
++    for (int c = 0; c < cols_ab; c += 8) {
++      const __m256i vp = _mm256_loadu_si256((const __m256i *)(p_row + c));
++      const __m256i vz = _mm256_min_epu32(
++          _mm256_srli_epi32(_mm256_add_epi32(_mm256_mullo_epi32(vp, vs), vrnd_z),
++                            SGRPROJ_MTABLE_BITS),
++          v255);
++      const __m256i va = sgr_lookup_a_avx2(vz);
++      const __m256i vinv = _mm256_sub_epi32(vsgr, va);
++      const __m256i vinv_n = _mm256_madd_epi16(vinv, vone_n);
++      const __m256i vs1 = _mm256_loadu_si256((const __m256i *)(s1_row + c));
++      const __m256i vb = _mm256_srli_epi32(
++          _mm256_add_epi32(_mm256_mullo_epi32(vinv_n, vs1), vrnd_b),
++          SGRPROJ_RECIP_BITS);
++      _mm256_storeu_si256((__m256i *)(a_out + c), va);
++      _mm256_storeu_si256((__m256i *)(b_out + c), vb);
++    }
++  } else {
++    const uint16_t *const s1_row = (const uint16_t *)stats->sum1_r0 + off;
++    for (int c = 0; c < cols_ab; c += 8) {
++      const __m256i vp = _mm256_loadu_si256((const __m256i *)(p_row + c));
++      const __m256i vz = _mm256_min_epu32(
++          _mm256_srli_epi32(_mm256_add_epi32(_mm256_mullo_epi32(vp, vs), vrnd_z),
++                            SGRPROJ_MTABLE_BITS),
++          v255);
++      const __m256i va = sgr_lookup_a_avx2(vz);
++      const __m256i vinv = _mm256_sub_epi32(vsgr, va);
++      const __m256i vinv_n = _mm256_madd_epi16(vinv, vone_n);
++      const __m256i vs1 =
++          _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(s1_row + c)));
++      const __m256i vb = _mm256_srli_epi32(
++          _mm256_add_epi32(_mm256_mullo_epi32(vinv_n, vs1), vrnd_b),
++          SGRPROJ_RECIP_BITS);
++      _mm256_storeu_si256((__m256i *)(a_out + c), va);
++      _mm256_storeu_si256((__m256i *)(b_out + c), vb);
++    }
++  }
++  const int c_end = (cols_ab + 7) & ~7;
++  a_out[c_end] = a_out[c_end + 1] = 0;
++  b_out[c_end] = b_out[c_end + 1] = 0;
++}
++
++static inline void sgr_calc_ab_r1_row_avx2(const SgrSearchStats *stats,
++                                           int r1_row, int x0, int cols_ab,
++                                           uint32_t s, int32_t *a_out,
++                                           int32_t *b_out) {
++  const ptrdiff_t off = (ptrdiff_t)r1_row * stats->stride + x0;
++  const uint32_t *const p_row = stats->p_r1 + off;
++  const uint16_t *const s1_row = stats->sum1_r1 + off;
++  const __m256i vs = _mm256_set1_epi32((int)s);
++  const __m256i vrnd_z = _mm256_set1_epi32(1 << (SGRPROJ_MTABLE_BITS - 1));
++  const __m256i vrnd_b = _mm256_set1_epi32(1 << (SGRPROJ_RECIP_BITS - 1));
++  const __m256i v255 = _mm256_set1_epi32(255);
++  const __m256i vsgr = _mm256_set1_epi32(SGRPROJ_SGR);
++  const __m256i vone_n = _mm256_set1_epi32(av1_one_by_x[8]);
++
++  for (int c = 0; c < cols_ab; c += 8) {
++    const __m256i vp = _mm256_loadu_si256((const __m256i *)(p_row + c));
++    const __m256i vz = _mm256_min_epu32(
++        _mm256_srli_epi32(_mm256_add_epi32(_mm256_mullo_epi32(vp, vs), vrnd_z),
++                          SGRPROJ_MTABLE_BITS),
++        v255);
++    const __m256i va = sgr_lookup_a_avx2(vz);
++    const __m256i vinv = _mm256_sub_epi32(vsgr, va);
++    const __m256i vinv_n = _mm256_madd_epi16(vinv, vone_n);
++    const __m256i vs1 =
++        _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(s1_row + c)));
++    const __m256i vb = _mm256_srli_epi32(
++        _mm256_add_epi32(_mm256_mullo_epi32(vinv_n, vs1), vrnd_b),
++        SGRPROJ_RECIP_BITS);
++    _mm256_storeu_si256((__m256i *)(a_out + c), va);
++    _mm256_storeu_si256((__m256i *)(b_out + c), vb);
++  }
++  const int c_end = (cols_ab + 7) & ~7;
++  a_out[c_end] = a_out[c_end + 1] = 0;
++  b_out[c_end] = b_out[c_end + 1] = 0;
++}
++
++static inline __m256i sgr_load8_pix_avx2(const uint8_t *buf8, int stride,
++                                         int row, int col, int highbd) {
++#if CONFIG_AV1_HIGHBITDEPTH
++  if (highbd) {
++    const uint16_t *const p =
++        CONVERT_TO_SHORTPTR(buf8) + (ptrdiff_t)row * stride + col;
++    return _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)p));
++  }
++#else
++  (void)highbd;
++#endif
++  const uint8_t *const p = buf8 + (ptrdiff_t)row * stride + col;
++  return _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)p));
++}
++
++static inline int32_t sgr_load1_pix_avx2(const uint8_t *buf8, int stride,
++                                         int row, int col, int highbd) {
++#if CONFIG_AV1_HIGHBITDEPTH
++  if (highbd) {
++    return (int32_t)CONVERT_TO_SHORTPTR(buf8)[(ptrdiff_t)row * stride + col];
++  }
++#else
++  (void)highbd;
++#endif
++  return (int32_t)buf8[(ptrdiff_t)row * stride + col];
++}
++
++static inline __m256i sgr_mul_acc64_avx2(__m256i acc, __m256i a, __m256i b) {
++  const __m256i pe = _mm256_mul_epi32(a, b);
++  const __m256i po =
++      _mm256_mul_epi32(_mm256_srli_epi64(a, 32), _mm256_srli_epi64(b, 32));
++  return _mm256_add_epi64(acc, _mm256_add_epi64(pe, po));
++}
++
++static inline int64_t sgr_hsum_i64_avx2(__m256i v) {
++  const __m128i lo = _mm256_castsi256_si128(v);
++  const __m128i hi = _mm256_extracti128_si256(v, 1);
++  const __m128i s = _mm_add_epi64(lo, hi);
++  const __m128i s2 = _mm_add_epi64(s, _mm_unpackhi_epi64(s, s));
++  return _mm_cvtsi128_si64(s2);
++}
++
++static inline __m256i sgr_acc_i32_to_i64_avx2(__m256i acc64, __m256i sum32) {
++  const __m256i lo = _mm256_cvtepi32_epi64(_mm256_castsi256_si128(sum32));
++  const __m256i hi = _mm256_cvtepi32_epi64(_mm256_extracti128_si256(sum32, 1));
++  return _mm256_add_epi64(acc64, _mm256_add_epi64(lo, hi));
++}
++
++static inline __m256i sgr_madd16_pair_avx2(__m256i a_lo, __m256i a_hi,
++                                           __m256i b_lo, __m256i b_hi) {
++  const __m256i a16 = _mm256_packs_epi32(a_lo, a_hi);
++  const __m256i b16 = _mm256_packs_epi32(b_lo, b_hi);
++  return _mm256_madd_epi16(a16, b16);
++}
++
++static inline __m256i sgr_565_avx2(const int32_t *t, int j) {
++  const __m256i t0 = _mm256_loadu_si256((const __m256i *)(t + j));
++  const __m256i t1 = _mm256_loadu_si256((const __m256i *)(t + j + 1));
++  const __m256i t2 = _mm256_loadu_si256((const __m256i *)(t + j + 2));
++  const __m256i lr = _mm256_add_epi32(t0, t2);
++  const __m256i x5 = _mm256_add_epi32(lr, _mm256_slli_epi32(lr, 2));
++  const __m256i x6 =
++      _mm256_add_epi32(_mm256_slli_epi32(t1, 1), _mm256_slli_epi32(t1, 2));
++  return _mm256_add_epi32(x5, x6);
++}
++
++static inline void sgr_343_444_avx2(const int32_t *t, int j, __m256i *out343,
++                                    __m256i *out444) {
++  const __m256i t0 = _mm256_loadu_si256((const __m256i *)(t + j));
++  const __m256i t1 = _mm256_loadu_si256((const __m256i *)(t + j + 1));
++  const __m256i t2 = _mm256_loadu_si256((const __m256i *)(t + j + 2));
++  const __m256i lr = _mm256_add_epi32(t0, t2);
++  const __m256i x3 = _mm256_add_epi32(lr, _mm256_slli_epi32(lr, 1));
++  *out343 = _mm256_add_epi32(x3, _mm256_slli_epi32(t1, 2));
++  *out444 = _mm256_slli_epi32(_mm256_add_epi32(lr, t1), 2);
++}
++
++int av1_sgr_filter_and_proj_params_cached_avx2(
++    const SgrSearchStats *stats, const uint8_t *dgd8, int dgd_stride,
++    const uint8_t *src8, int src_stride, int32_t *flt0, int32_t *flt1,
++    int flt_stride, int sgr_params_idx, int highbd, int64_t H[2][2],
++    int64_t C[2]) {
++#if !CONFIG_AV1_HIGHBITDEPTH
++  if (highbd) return -1;
++#endif
++  if (stats == NULL || stats->width <= 0 || stats->height <= 0 ||
++      stats->width > INT_MAX - 64 || stats->height > INT_MAX - 3 ||
++      stats->stride < stats->width + 2 ||
++      stats->r0_rows < ((stats->height + 3) >> 1) ||
++      stats->r1_rows < stats->height + 2 ||
++      (stats->bit_depth != 8 && stats->bit_depth != 10 &&
++       stats->bit_depth != 12) ||
++      (stats->bit_depth > 8 && !highbd) || stats->p_r0 == NULL ||
++      stats->sum1_r0 == NULL || stats->p_r1 == NULL || stats->sum1_r1 == NULL ||
++      dgd8 == NULL || src8 == NULL || H == NULL || C == NULL ||
++      dgd_stride < stats->width || src_stride < stats->width ||
++      sgr_params_idx < 0 || sgr_params_idx >= SGRPROJ_PARAMS) {
++    return -1;
++  }
++
++  const sgr_params_type *const params = &av1_sgr_params[sgr_params_idx];
++  const bool has_r0 = params->r[0] > 0;
++  const bool has_r1 = params->r[1] > 0;
++  if ((has_r0 && flt0 == NULL) || (has_r1 && flt1 == NULL) ||
++      ((has_r0 || has_r1) && flt_stride < stats->width)) {
++    return -1;
++  }
++
++  H[0][0] = 0;
++  H[0][1] = 0;
++  H[1][0] = 0;
++  H[1][1] = 0;
++  C[0] = 0;
++  C[1] = 0;
++
++  const int width = stats->width;
++  const int height = stats->height;
++  int64_t h00 = 0, h01 = 0, h11 = 0, c0 = 0, c1 = 0;
++  __m256i vh00 = _mm256_setzero_si256();
++  __m256i vh01 = _mm256_setzero_si256();
++  __m256i vh11 = _mm256_setzero_si256();
++  __m256i vc0 = _mm256_setzero_si256();
++  __m256i vc1 = _mm256_setzero_si256();
++
++  DECLARE_ALIGNED(32, int32_t, a0_cross[64]);
++  DECLARE_ALIGNED(32, int32_t, b0_cross[64]);
++  DECLARE_ALIGNED(32, int32_t, a1_343[3][64]);
++  DECLARE_ALIGNED(32, int32_t, b1_343[3][64]);
++  DECLARE_ALIGNED(32, int32_t, a1_444[64]);
++  DECLARE_ALIGNED(32, int32_t, b1_444[64]);
++  DECLARE_ALIGNED(32, int32_t, tmp_a[80]);
++  DECLARE_ALIGNED(32, int32_t, tmp_b[80]);
++  tmp_a[72] = tmp_a[73] = 0;
++  tmp_b[72] = tmp_b[73] = 0;
++
++  const int shift_even = SGRPROJ_SGR_BITS + 5 - SGRPROJ_RST_BITS;
++  const int shift_odd = SGRPROJ_SGR_BITS + 4 - SGRPROJ_RST_BITS;
++  const __m256i vrnd_even = _mm256_set1_epi32(1 << (shift_even - 1));
++  const __m256i vrnd_odd = _mm256_set1_epi32(1 << (shift_odd - 1));
++
++  for (int x0 = 0; x0 < width; x0 += 64) {
++    const int strip_w = AOMMIN(64, width - x0);
++    const int cols_ab = strip_w + 2;
++    const int vec_w = strip_w & ~7;
++
++    if (has_r0) {
++      sgr_calc_ab_r0_row_avx2(stats, 0, x0, cols_ab, (uint32_t)params->s[0],
++                              tmp_a, tmp_b);
++      for (int j = 0; j < strip_w; j += 8) {
++        _mm256_store_si256((__m256i *)(a0_cross + j), sgr_565_avx2(tmp_a, j));
++        _mm256_store_si256((__m256i *)(b0_cross + j), sgr_565_avx2(tmp_b, j));
++      }
++    }
++
++    int32_t *ap0 = a1_343[0];
++    int32_t *ap1 = a1_343[1];
++    int32_t *ap2 = a1_343[2];
++    int32_t *bp0 = b1_343[0];
++    int32_t *bp1 = b1_343[1];
++    int32_t *bp2 = b1_343[2];
++
++    if (has_r1) {
++      sgr_calc_ab_r1_row_avx2(stats, 0, x0, cols_ab, (uint32_t)params->s[1],
++                              tmp_a, tmp_b);
++      for (int j = 0; j < strip_w; j += 8) {
++        __m256i a343, b343, dummy;
++        sgr_343_444_avx2(tmp_a, j, &a343, &dummy);
++        sgr_343_444_avx2(tmp_b, j, &b343, &dummy);
++        _mm256_store_si256((__m256i *)(ap0 + j), a343);
++        _mm256_store_si256((__m256i *)(bp0 + j), b343);
++      }
++      sgr_calc_ab_r1_row_avx2(stats, 1, x0, cols_ab, (uint32_t)params->s[1],
++                              tmp_a, tmp_b);
++      for (int j = 0; j < strip_w; j += 8) {
++        __m256i a343, a444, b343, b444;
++        sgr_343_444_avx2(tmp_a, j, &a343, &a444);
++        sgr_343_444_avx2(tmp_b, j, &b343, &b444);
++        _mm256_store_si256((__m256i *)(ap1 + j), a343);
++        _mm256_store_si256((__m256i *)(bp1 + j), b343);
++        _mm256_store_si256((__m256i *)(a1_444 + j), a444);
++        _mm256_store_si256((__m256i *)(b1_444 + j), b444);
++      }
++    }
++
++    if (has_r0 && has_r1) {
++      const int vec16_w = (!highbd) ? (strip_w & ~15) : 0;
++      for (int i = 0; i < height; i += 2) {
++        const bool has_odd = (i + 1 < height);
++        sgr_calc_ab_r0_row_avx2(stats, (i >> 1) + 1, x0, cols_ab,
++                                (uint32_t)params->s[0], tmp_a, tmp_b);
++        int32_t *const flt0_e = flt0 + (ptrdiff_t)i * flt_stride + x0;
++        int32_t *const flt0_o =
++            has_odd ? flt0 + (ptrdiff_t)(i + 1) * flt_stride + x0 : NULL;
++        int j = 0;
++        if (has_odd) {
++          for (; j < vec_w; j += 8) {
++            const __m256i a565 = sgr_565_avx2(tmp_a, j);
++            const __m256i b565 = sgr_565_avx2(tmp_b, j);
++            const __m256i ae = _mm256_add_epi32(
++                _mm256_load_si256((const __m256i *)(a0_cross + j)), a565);
++            const __m256i be = _mm256_add_epi32(
++                _mm256_load_si256((const __m256i *)(b0_cross + j)), b565);
++            const __m256i de =
++                sgr_load8_pix_avx2(dgd8, dgd_stride, i, x0 + j, highbd);
++            const __m256i fe = _mm256_srai_epi32(
++                _mm256_add_epi32(_mm256_add_epi32(_mm256_madd_epi16(ae, de), be),
++                                 vrnd_even),
++                shift_even);
++            _mm256_storeu_si256((__m256i *)(flt0_e + j), fe);
++            _mm256_store_si256((__m256i *)(a0_cross + j), a565);
++            _mm256_store_si256((__m256i *)(b0_cross + j), b565);
++            const __m256i d_odd =
++                sgr_load8_pix_avx2(dgd8, dgd_stride, i + 1, x0 + j, highbd);
++            const __m256i fo = _mm256_srai_epi32(
++                _mm256_add_epi32(
++                    _mm256_add_epi32(_mm256_madd_epi16(a565, d_odd), b565),
++                    vrnd_odd),
++                shift_odd);
++            _mm256_storeu_si256((__m256i *)(flt0_o + j), fo);
++          }
++        } else {
++          for (; j < vec_w; j += 8) {
++            const __m256i a565 = sgr_565_avx2(tmp_a, j);
++            const __m256i b565 = sgr_565_avx2(tmp_b, j);
++            const __m256i ae = _mm256_add_epi32(
++                _mm256_load_si256((const __m256i *)(a0_cross + j)), a565);
++            const __m256i be = _mm256_add_epi32(
++                _mm256_load_si256((const __m256i *)(b0_cross + j)), b565);
++            const __m256i de =
++                sgr_load8_pix_avx2(dgd8, dgd_stride, i, x0 + j, highbd);
++            const __m256i fe = _mm256_srai_epi32(
++                _mm256_add_epi32(_mm256_add_epi32(_mm256_madd_epi16(ae, de), be),
++                                 vrnd_even),
++                shift_even);
++            _mm256_storeu_si256((__m256i *)(flt0_e + j), fe);
++            _mm256_store_si256((__m256i *)(a0_cross + j), a565);
++            _mm256_store_si256((__m256i *)(b0_cross + j), b565);
++          }
++        }
++        for (; j < strip_w; ++j) {
++          const int32_t a565 = 5 * (tmp_a[j] + tmp_a[j + 2]) + 6 * tmp_a[j + 1];
++          const int32_t b565 = 5 * (tmp_b[j] + tmp_b[j + 2]) + 6 * tmp_b[j + 1];
++          const int32_t de = sgr_load1_pix_avx2(dgd8, dgd_stride, i, x0 + j, highbd);
++          flt0_e[j] =
++              ROUND_POWER_OF_TWO((a0_cross[j] + a565) * de + (b0_cross[j] + b565),
++                                 shift_even);
++          a0_cross[j] = a565;
++          b0_cross[j] = b565;
++          if (has_odd) {
++            const int32_t d_odd =
++                sgr_load1_pix_avx2(dgd8, dgd_stride, i + 1, x0 + j, highbd);
++            flt0_o[j] = ROUND_POWER_OF_TWO(a565 * d_odd + b565, shift_odd);
++          }
++        }
++
++        const int rows_in_pair = has_odd ? 2 : 1;
++        for (int r = 0; r < rows_in_pair; ++r) {
++          const int row = i + r;
++          sgr_calc_ab_r1_row_avx2(stats, row + 2, x0, cols_ab,
++                                  (uint32_t)params->s[1], tmp_a, tmp_b);
++          const int32_t *const f0_row = flt0 + (ptrdiff_t)row * flt_stride + x0;
++          int32_t *const f1_row = flt1 + (ptrdiff_t)row * flt_stride + x0;
++          j = 0;
++          if (vec16_w > 0) {
++            __m256i rh00 = _mm256_setzero_si256();
++            __m256i rh01 = _mm256_setzero_si256();
++            __m256i rh11 = _mm256_setzero_si256();
++            __m256i rc0 = _mm256_setzero_si256();
++            __m256i rc1 = _mm256_setzero_si256();
++            const uint8_t *const dgd_p = dgd8 + (ptrdiff_t)row * dgd_stride + x0;
++            const uint8_t *const src_p = src8 + (ptrdiff_t)row * src_stride + x0;
++            for (; j < vec16_w; j += 16) {
++              __m256i a343_0, a444_0, b343_0, b444_0;
++              __m256i a343_1, a444_1, b343_1, b444_1;
++              sgr_343_444_avx2(tmp_a, j, &a343_0, &a444_0);
++              sgr_343_444_avx2(tmp_b, j, &b343_0, &b444_0);
++              sgr_343_444_avx2(tmp_a, j + 8, &a343_1, &a444_1);
++              sgr_343_444_avx2(tmp_b, j + 8, &b343_1, &b444_1);
++
++              const __m256i ax0 = _mm256_add_epi32(
++                  _mm256_add_epi32(_mm256_load_si256((const __m256i *)(ap0 + j)),
++                                   _mm256_load_si256((const __m256i *)(a1_444 + j))),
++                  a343_0);
++              const __m256i bx0 = _mm256_add_epi32(
++                  _mm256_add_epi32(_mm256_load_si256((const __m256i *)(bp0 + j)),
++                                   _mm256_load_si256((const __m256i *)(b1_444 + j))),
++                  b343_0);
++              const __m256i ax1 = _mm256_add_epi32(
++                  _mm256_add_epi32(_mm256_load_si256((const __m256i *)(ap0 + j + 8)),
++                                   _mm256_load_si256((const __m256i *)(a1_444 + j + 8))),
++                  a343_1);
++              const __m256i bx1 = _mm256_add_epi32(
++                  _mm256_add_epi32(_mm256_load_si256((const __m256i *)(bp0 + j + 8)),
++                                   _mm256_load_si256((const __m256i *)(b1_444 + j + 8))),
++                  b343_1);
++
++              _mm256_store_si256((__m256i *)(ap2 + j), a343_0);
++              _mm256_store_si256((__m256i *)(bp2 + j), b343_0);
++              _mm256_store_si256((__m256i *)(a1_444 + j), a444_0);
++              _mm256_store_si256((__m256i *)(b1_444 + j), b444_0);
++              _mm256_store_si256((__m256i *)(ap2 + j + 8), a343_1);
++              _mm256_store_si256((__m256i *)(bp2 + j + 8), b343_1);
++              _mm256_store_si256((__m256i *)(a1_444 + j + 8), a444_1);
++              _mm256_store_si256((__m256i *)(b1_444 + j + 8), b444_1);
++
++              const __m128i d16_raw = _mm_loadu_si128((const __m128i *)(dgd_p + j));
++              const __m128i s16_raw = _mm_loadu_si128((const __m128i *)(src_p + j));
++              const __m256i d0 = _mm256_cvtepu8_epi32(d16_raw);
++              const __m256i d1 = _mm256_cvtepu8_epi32(_mm_srli_si128(d16_raw, 8));
++              const __m256i sv0 = _mm256_cvtepu8_epi32(s16_raw);
++              const __m256i sv1 = _mm256_cvtepu8_epi32(_mm_srli_si128(s16_raw, 8));
++
++              const __m256i f1_v0 = _mm256_srai_epi32(
++                  _mm256_add_epi32(_mm256_add_epi32(_mm256_madd_epi16(ax0, d0), bx0),
++                                   vrnd_even),
++                  shift_even);
++              const __m256i f1_v1 = _mm256_srai_epi32(
++                  _mm256_add_epi32(_mm256_add_epi32(_mm256_madd_epi16(ax1, d1), bx1),
++                                   vrnd_even),
++                  shift_even);
++              _mm256_storeu_si256((__m256i *)(f1_row + j), f1_v0);
++              _mm256_storeu_si256((__m256i *)(f1_row + j + 8), f1_v1);
++
++              const __m256i u0 = _mm256_slli_epi32(d0, SGRPROJ_RST_BITS);
++              const __m256i u1 = _mm256_slli_epi32(d1, SGRPROJ_RST_BITS);
++              const __m256i f0_0 = _mm256_sub_epi32(
++                  _mm256_loadu_si256((const __m256i *)(f0_row + j)), u0);
++              const __m256i f0_1 = _mm256_sub_epi32(
++                  _mm256_loadu_si256((const __m256i *)(f0_row + j + 8)), u1);
++              const __m256i f1_0 = _mm256_sub_epi32(f1_v0, u0);
++              const __m256i f1_1 = _mm256_sub_epi32(f1_v1, u1);
++              const __m256i s0 = _mm256_sub_epi32(
++                  _mm256_slli_epi32(sv0, SGRPROJ_RST_BITS), u0);
++              const __m256i s1 = _mm256_sub_epi32(
++                  _mm256_slli_epi32(sv1, SGRPROJ_RST_BITS), u1);
++
++              const __m256i f0_16 = _mm256_packs_epi32(f0_0, f0_1);
++              const __m256i f1_16 = _mm256_packs_epi32(f1_0, f1_1);
++              const __m256i s_16 = _mm256_packs_epi32(s0, s1);
++              rh00 = _mm256_add_epi32(rh00, _mm256_madd_epi16(f0_16, f0_16));
++              rh01 = _mm256_add_epi32(rh01, _mm256_madd_epi16(f0_16, f1_16));
++              rh11 = _mm256_add_epi32(rh11, _mm256_madd_epi16(f1_16, f1_16));
++              rc0 = _mm256_add_epi32(rc0, _mm256_madd_epi16(f0_16, s_16));
++              rc1 = _mm256_add_epi32(rc1, _mm256_madd_epi16(f1_16, s_16));
++            }
++            vh00 = sgr_acc_i32_to_i64_avx2(vh00, rh00);
++            vh01 = sgr_acc_i32_to_i64_avx2(vh01, rh01);
++            vh11 = sgr_acc_i32_to_i64_avx2(vh11, rh11);
++            vc0 = sgr_acc_i32_to_i64_avx2(vc0, rc0);
++            vc1 = sgr_acc_i32_to_i64_avx2(vc1, rc1);
++          }
++          for (; j < vec_w; j += 8) {
++            __m256i a343, a444_next, b343, b444_next;
++            sgr_343_444_avx2(tmp_a, j, &a343, &a444_next);
++            sgr_343_444_avx2(tmp_b, j, &b343, &b444_next);
++            const __m256i ax = _mm256_add_epi32(
++                _mm256_add_epi32(_mm256_load_si256((const __m256i *)(ap0 + j)),
++                                 _mm256_load_si256((const __m256i *)(a1_444 + j))),
++                a343);
++            const __m256i bx = _mm256_add_epi32(
++                _mm256_add_epi32(_mm256_load_si256((const __m256i *)(bp0 + j)),
++                                 _mm256_load_si256((const __m256i *)(b1_444 + j))),
++                b343);
++            _mm256_store_si256((__m256i *)(ap2 + j), a343);
++            _mm256_store_si256((__m256i *)(bp2 + j), b343);
++            _mm256_store_si256((__m256i *)(a1_444 + j), a444_next);
++            _mm256_store_si256((__m256i *)(b1_444 + j), b444_next);
++
++            const __m256i d = sgr_load8_pix_avx2(dgd8, dgd_stride, row, x0 + j, highbd);
++            const __m256i sv = sgr_load8_pix_avx2(src8, src_stride, row, x0 + j, highbd);
++            const __m256i f1_val = _mm256_srai_epi32(
++                _mm256_add_epi32(_mm256_add_epi32(_mm256_madd_epi16(ax, d), bx),
++                                 vrnd_even),
++                shift_even);
++            _mm256_storeu_si256((__m256i *)(f1_row + j), f1_val);
++            const __m256i u = _mm256_slli_epi32(d, SGRPROJ_RST_BITS);
++            const __m256i f0 = _mm256_sub_epi32(
++                _mm256_loadu_si256((const __m256i *)(f0_row + j)), u);
++            const __m256i f1 = _mm256_sub_epi32(f1_val, u);
++            const __m256i s = _mm256_sub_epi32(
++                _mm256_slli_epi32(sv, SGRPROJ_RST_BITS), u);
++            vh00 = sgr_mul_acc64_avx2(vh00, f0, f0);
++            vh01 = sgr_mul_acc64_avx2(vh01, f0, f1);
++            vh11 = sgr_mul_acc64_avx2(vh11, f1, f1);
++            vc0 = sgr_mul_acc64_avx2(vc0, f0, s);
++            vc1 = sgr_mul_acc64_avx2(vc1, f1, s);
++          }
++          for (; j < strip_w; ++j) {
++            const int32_t alr = tmp_a[j] + tmp_a[j + 2];
++            const int32_t blr = tmp_b[j] + tmp_b[j + 2];
++            const int32_t a343 = 3 * alr + 4 * tmp_a[j + 1];
++            const int32_t b343 = 3 * blr + 4 * tmp_b[j + 1];
++            const int32_t ax = ap0[j] + a1_444[j] + a343;
++            const int32_t bx = bp0[j] + b1_444[j] + b343;
++            ap2[j] = a343;
++            bp2[j] = b343;
++            a1_444[j] = (alr + tmp_a[j + 1]) * 4;
++            b1_444[j] = (blr + tmp_b[j + 1]) * 4;
++            const int32_t d = sgr_load1_pix_avx2(dgd8, dgd_stride, row, x0 + j, highbd);
++            const int32_t sv = sgr_load1_pix_avx2(src8, src_stride, row, x0 + j, highbd);
++            const int32_t flt1_val = ROUND_POWER_OF_TWO(ax * d + bx, shift_even);
++            f1_row[j] = flt1_val;
++            const int32_t u = d << SGRPROJ_RST_BITS;
++            const int32_t f0 = f0_row[j] - u;
++            const int32_t f1 = flt1_val - u;
++            const int32_t s = (sv << SGRPROJ_RST_BITS) - u;
++            h00 += (int64_t)f0 * f0;
++            h01 += (int64_t)f0 * f1;
++            h11 += (int64_t)f1 * f1;
++            c0 += (int64_t)f0 * s;
++            c1 += (int64_t)f1 * s;
++          }
++          int32_t *const ta = ap0;
++          ap0 = ap1;
++          ap1 = ap2;
++          ap2 = ta;
++          int32_t *const tb = bp0;
++          bp0 = bp1;
++          bp1 = bp2;
++          bp2 = tb;
++        }
++      }
++    } else if (has_r0) {
++      for (int i = 0; i < height; i += 2) {
++        const bool has_odd = (i + 1 < height);
++        sgr_calc_ab_r0_row_avx2(stats, (i >> 1) + 1, x0, cols_ab,
++                                (uint32_t)params->s[0], tmp_a, tmp_b);
++        int32_t *const flt0_e = flt0 + (ptrdiff_t)i * flt_stride + x0;
++        int32_t *const flt0_o =
++            has_odd ? flt0 + (ptrdiff_t)(i + 1) * flt_stride + x0 : NULL;
++        int j = 0;
++        for (; j < vec_w; j += 8) {
++          const __m256i a565 = sgr_565_avx2(tmp_a, j);
++          const __m256i b565 = sgr_565_avx2(tmp_b, j);
++          const __m256i ae =
++              _mm256_add_epi32(_mm256_load_si256((const __m256i *)(a0_cross + j)),
++                               a565);
++          const __m256i be =
++              _mm256_add_epi32(_mm256_load_si256((const __m256i *)(b0_cross + j)),
++                               b565);
++          const __m256i de = sgr_load8_pix_avx2(dgd8, dgd_stride, i, x0 + j, highbd);
++          const __m256i sve = sgr_load8_pix_avx2(src8, src_stride, i, x0 + j, highbd);
++          const __m256i fe = _mm256_srai_epi32(
++              _mm256_add_epi32(_mm256_add_epi32(_mm256_mullo_epi32(ae, de), be),
++                               vrnd_even),
++              shift_even);
++          _mm256_storeu_si256((__m256i *)(flt0_e + j), fe);
++          _mm256_store_si256((__m256i *)(a0_cross + j), a565);
++          _mm256_store_si256((__m256i *)(b0_cross + j), b565);
++          const __m256i ue = _mm256_slli_epi32(de, SGRPROJ_RST_BITS);
++          const __m256i se = _mm256_sub_epi32(
++              _mm256_slli_epi32(sve, SGRPROJ_RST_BITS), ue);
++          const __m256i f0e = _mm256_sub_epi32(fe, ue);
++          vh00 = sgr_mul_acc64_avx2(vh00, f0e, f0e);
++          vc0 = sgr_mul_acc64_avx2(vc0, f0e, se);
++          if (has_odd) {
++            const __m256i d_odd =
++                sgr_load8_pix_avx2(dgd8, dgd_stride, i + 1, x0 + j, highbd);
++            const __m256i sv_odd =
++                sgr_load8_pix_avx2(src8, src_stride, i + 1, x0 + j, highbd);
++            const __m256i fo = _mm256_srai_epi32(
++                _mm256_add_epi32(
++                    _mm256_add_epi32(_mm256_mullo_epi32(a565, d_odd), b565),
++                    vrnd_odd),
++                shift_odd);
++            _mm256_storeu_si256((__m256i *)(flt0_o + j), fo);
++            const __m256i uo = _mm256_slli_epi32(d_odd, SGRPROJ_RST_BITS);
++            const __m256i so = _mm256_sub_epi32(
++                _mm256_slli_epi32(sv_odd, SGRPROJ_RST_BITS), uo);
++            const __m256i f0o = _mm256_sub_epi32(fo, uo);
++            vh00 = sgr_mul_acc64_avx2(vh00, f0o, f0o);
++            vc0 = sgr_mul_acc64_avx2(vc0, f0o, so);
++          }
++        }
++        for (; j < strip_w; ++j) {
++          const int32_t a565 = 5 * (tmp_a[j] + tmp_a[j + 2]) + 6 * tmp_a[j + 1];
++          const int32_t b565 = 5 * (tmp_b[j] + tmp_b[j + 2]) + 6 * tmp_b[j + 1];
++          const int32_t de = sgr_load1_pix_avx2(dgd8, dgd_stride, i, x0 + j, highbd);
++          const int32_t sve = sgr_load1_pix_avx2(src8, src_stride, i, x0 + j, highbd);
++          const int32_t flt0_ev =
++              ROUND_POWER_OF_TWO((a0_cross[j] + a565) * de + (b0_cross[j] + b565),
++                                 shift_even);
++          flt0_e[j] = flt0_ev;
++          a0_cross[j] = a565;
++          b0_cross[j] = b565;
++          const int32_t ue = de << SGRPROJ_RST_BITS;
++          const int32_t se = (sve << SGRPROJ_RST_BITS) - ue;
++          const int32_t f0e = flt0_ev - ue;
++          h00 += (int64_t)f0e * f0e;
++          c0 += (int64_t)f0e * se;
++          if (has_odd) {
++            const int32_t d_odd =
++                sgr_load1_pix_avx2(dgd8, dgd_stride, i + 1, x0 + j, highbd);
++            const int32_t sv_odd =
++                sgr_load1_pix_avx2(src8, src_stride, i + 1, x0 + j, highbd);
++            const int32_t flt0_ov =
++                ROUND_POWER_OF_TWO(a565 * d_odd + b565, shift_odd);
++            flt0_o[j] = flt0_ov;
++            const int32_t uo = d_odd << SGRPROJ_RST_BITS;
++            const int32_t so = (sv_odd << SGRPROJ_RST_BITS) - uo;
++            const int32_t f0o = flt0_ov - uo;
++            h00 += (int64_t)f0o * f0o;
++            c0 += (int64_t)f0o * so;
++          }
++        }
++      }
++    } else if (has_r1) {
++      for (int i = 0; i < height; ++i) {
++        sgr_calc_ab_r1_row_avx2(stats, i + 2, x0, cols_ab,
++                                (uint32_t)params->s[1], tmp_a, tmp_b);
++        int32_t *const f1_row = flt1 + (ptrdiff_t)i * flt_stride + x0;
++        int j = 0;
++        for (; j < vec_w; j += 8) {
++          __m256i a343, a444_next, b343, b444_next;
++          sgr_343_444_avx2(tmp_a, j, &a343, &a444_next);
++          sgr_343_444_avx2(tmp_b, j, &b343, &b444_next);
++          const __m256i ax = _mm256_add_epi32(
++              _mm256_add_epi32(_mm256_load_si256((const __m256i *)(ap0 + j)),
++                               _mm256_load_si256((const __m256i *)(a1_444 + j))),
++              a343);
++          const __m256i bx = _mm256_add_epi32(
++              _mm256_add_epi32(_mm256_load_si256((const __m256i *)(bp0 + j)),
++                               _mm256_load_si256((const __m256i *)(b1_444 + j))),
++              b343);
++          _mm256_store_si256((__m256i *)(ap2 + j), a343);
++          _mm256_store_si256((__m256i *)(bp2 + j), b343);
++          _mm256_store_si256((__m256i *)(a1_444 + j), a444_next);
++          _mm256_store_si256((__m256i *)(b1_444 + j), b444_next);
++          const __m256i d = sgr_load8_pix_avx2(dgd8, dgd_stride, i, x0 + j, highbd);
++          const __m256i sv = sgr_load8_pix_avx2(src8, src_stride, i, x0 + j, highbd);
++          const __m256i f1_val = _mm256_srai_epi32(
++              _mm256_add_epi32(_mm256_add_epi32(_mm256_mullo_epi32(ax, d), bx),
++                               vrnd_even),
++              shift_even);
++          _mm256_storeu_si256((__m256i *)(f1_row + j), f1_val);
++          const __m256i u = _mm256_slli_epi32(d, SGRPROJ_RST_BITS);
++          const __m256i f1 = _mm256_sub_epi32(f1_val, u);
++          const __m256i s = _mm256_sub_epi32(
++              _mm256_slli_epi32(sv, SGRPROJ_RST_BITS), u);
++          vh11 = sgr_mul_acc64_avx2(vh11, f1, f1);
++          vc1 = sgr_mul_acc64_avx2(vc1, f1, s);
++        }
++        for (; j < strip_w; ++j) {
++          const int32_t alr = tmp_a[j] + tmp_a[j + 2];
++          const int32_t blr = tmp_b[j] + tmp_b[j + 2];
++          const int32_t a343 = 3 * alr + 4 * tmp_a[j + 1];
++          const int32_t b343 = 3 * blr + 4 * tmp_b[j + 1];
++          const int32_t ax = ap0[j] + a1_444[j] + a343;
++          const int32_t bx = bp0[j] + b1_444[j] + b343;
++          ap2[j] = a343;
++          bp2[j] = b343;
++          a1_444[j] = (alr + tmp_a[j + 1]) * 4;
++          b1_444[j] = (blr + tmp_b[j + 1]) * 4;
++          const int32_t d = sgr_load1_pix_avx2(dgd8, dgd_stride, i, x0 + j, highbd);
++          const int32_t sv = sgr_load1_pix_avx2(src8, src_stride, i, x0 + j, highbd);
++          const int32_t flt1_val = ROUND_POWER_OF_TWO(ax * d + bx, shift_even);
++          f1_row[j] = flt1_val;
++          const int32_t u = d << SGRPROJ_RST_BITS;
++          const int32_t f1 = flt1_val - u;
++          const int32_t s = (sv << SGRPROJ_RST_BITS) - u;
++          h11 += (int64_t)f1 * f1;
++          c1 += (int64_t)f1 * s;
++        }
++        int32_t *const ta = ap0;
++        ap0 = ap1;
++        ap1 = ap2;
++        ap2 = ta;
++        int32_t *const tb = bp0;
++        bp0 = bp1;
++        bp1 = bp2;
++        bp2 = tb;
++      }
++    }
++  }
++
++  h00 += sgr_hsum_i64_avx2(vh00);
++  h01 += sgr_hsum_i64_avx2(vh01);
++  h11 += sgr_hsum_i64_avx2(vh11);
++  c0 += sgr_hsum_i64_avx2(vc0);
++  c1 += sgr_hsum_i64_avx2(vc1);
++
++  const int64_t size = (int64_t)width * height;
++  if (has_r0 && has_r1) {
++    H[0][0] = h00 / size;
++    H[0][1] = h01 / size;
++    H[1][0] = H[0][1];
++    H[1][1] = h11 / size;
++    C[0] = c0 / size;
++    C[1] = c1 / size;
++  } else if (has_r0) {
++    H[0][0] = h00 / size;
++    C[0] = c0 / size;
++  } else if (has_r1) {
++    H[1][1] = h11 / size;
++    C[1] = c1 / size;
++  }
++  return 0;
++}
+-- 
+2.98.0.rc2.307.g244b56dba8-goog
+
