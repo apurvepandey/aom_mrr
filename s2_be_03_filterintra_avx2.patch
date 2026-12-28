@@ -1,0 +1,525 @@
+From 00ec8c9edc17802f3f51e529e57c9c654273e84b Mon Sep 17 00:00:00 2001
+From: Apurve Pandey <apurve@google.com>
+Date: Mon, 28 Dec 2026 09:45:40 +0000
+Subject: [PATCH] x86,avx2: Add av1_filter_intra_predictor_avx2
+
+Add a bit-exact 256-bit AVX2 filter-intra predictor replacing SSE4.1 on
+AVX2 targets.
+
+Standalone patch rooted on 7fe94f565ed3df8e902f13853540392b5a7655f2.
+Bit-exact (0.000% BD-rate).
+---
+ av1/av1.cmake                     |   1 +
+ av1/common/av1_rtcd_defs.pl       |   2 +-
+ av1/common/x86/filterintra_avx2.c | 474 ++++++++++++++++++++++++++++++
+ 3 files changed, 476 insertions(+), 1 deletion(-)
+ create mode 100644 av1/common/x86/filterintra_avx2.c
+
+diff --git a/av1/av1.cmake b/av1/av1.cmake
+index 007b588d79..b840b43091 100644
+--- a/av1/av1.cmake
++++ b/av1/av1.cmake
+@@ -324,6 +324,7 @@ list(APPEND AOM_AV1_COMMON_INTRIN_AVX2
+             "${AOM_ROOT}/av1/common/x86/cfl_avx2.c"
+             "${AOM_ROOT}/av1/common/x86/convolve_2d_avx2.c"
+             "${AOM_ROOT}/av1/common/x86/convolve_avx2.c"
++            "${AOM_ROOT}/av1/common/x86/filterintra_avx2.c"
+             "${AOM_ROOT}/av1/common/x86/highbd_inv_txfm_avx2.c"
+             "${AOM_ROOT}/av1/common/x86/jnt_convolve_avx2.c"
+             "${AOM_ROOT}/av1/common/x86/reconinter_avx2.c"
+diff --git a/av1/common/av1_rtcd_defs.pl b/av1/common/av1_rtcd_defs.pl
+index e2a8c1c25e..4da374591c 100644
+--- a/av1/common/av1_rtcd_defs.pl
++++ b/av1/common/av1_rtcd_defs.pl
+@@ -149,7 +149,7 @@ specialize qw/av1_dr_prediction_z3 sse4_1 avx2 neon/;
+ 
+ # FILTER_INTRA predictor functions
+ add_proto qw/void av1_filter_intra_predictor/, "uint8_t *dst, ptrdiff_t stride, TX_SIZE tx_size, const uint8_t *above, const uint8_t *left, int mode";
+-specialize qw/av1_filter_intra_predictor sse4_1 neon neon_i8mm/;
++specialize qw/av1_filter_intra_predictor sse4_1 avx2 neon neon_i8mm/;
+ 
+ # High bitdepth functions
+ 
+diff --git a/av1/common/x86/filterintra_avx2.c b/av1/common/x86/filterintra_avx2.c
+new file mode 100644
+index 0000000000..3cb4793548
+--- /dev/null
++++ b/av1/common/x86/filterintra_avx2.c
+@@ -0,0 +1,474 @@
++/*
++ * Copyright (c) 2026, Alliance for Open Media. All rights reserved.
++ *
++ * This source code is subject to the terms of the BSD 2 Clause License and
++ * the Alliance for Open Media Patent License 1.0. If the BSD 2 Clause License
++ * was not distributed with this source code in the LICENSE file, you can
++ * obtain it at www.aomedia.org/license/software. If the Alliance for Open
++ * Media Patent License 1.0 was not distributed with this source code in the
++ * PATENTS file, you can obtain it at www.aomedia.org/license/patent.
++ */
++
++#include <assert.h>
++#include <immintrin.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++#include "config/aom_config.h"
++#include "config/av1_rtcd.h"
++
++#include "aom_dsp/x86/synonyms.h"
++#include "av1/common/common_data.h"
++#include "av1/common/enums.h"
++#include "av1/common/reconintra.h"
++
++// Transposed paired filter taps for hadd-free _mm256_maddubs_epi16 evaluation.
++// For each mode and input pixel pair (p0,p1), (p2,p3), (p4,p5), (p6,0),
++// stores 8 pairs corresponding to the 8 output pixels of a 4x2 sub-block
++// (row 0: cols 0..3, row 1: cols 0..3).
++DECLARE_ALIGNED(16, static const int8_t,
++                kFilterIntraTapsPair[FILTER_INTRA_MODES][4][16]) = {
++  // FILTER_DC_PRED
++  {
++      { -6, 10, -5, 2, -3, 1, -3, 1, -4, 6, -3, 2, -3, 2, -3, 1 },
++      { 0, 0, 10, 0, 1, 10, 1, 2, 0, 0, 6, 0, 2, 6, 2, 2 },
++      { 0, 12, 0, 9, 0, 7, 10, 5, 0, 2, 0, 2, 0, 2, 6, 3 },
++      { 0, 0, 0, 0, 0, 0, 0, 0, 12, 0, 9, 0, 7, 0, 5, 0 },
++  },
++  // FILTER_V_PRED
++  {
++      { -10, 16, -6, 0, -4, 0, -2, 0, -10, 16, -6, 0, -4, 0, -2, 0 },
++      { 0, 0, 16, 0, 0, 16, 0, 0, 0, 0, 16, 0, 0, 16, 0, 0 },
++      { 0, 10, 0, 6, 0, 4, 16, 2, 0, 0, 0, 0, 0, 0, 16, 0 },
++      { 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 6, 0, 4, 0, 2, 0 },
++  },
++  // FILTER_H_PRED
++  {
++      { -8, 8, -8, 0, -8, 0, -8, 0, -4, 4, -4, 0, -4, 0, -4, 0 },
++      { 0, 0, 8, 0, 0, 8, 0, 0, 0, 0, 4, 0, 0, 4, 0, 0 },
++      { 0, 16, 0, 16, 0, 16, 8, 16, 0, 0, 0, 0, 0, 0, 4, 0 },
++      { 0, 0, 0, 0, 0, 0, 0, 0, 16, 0, 16, 0, 16, 0, 16, 0 },
++  },
++  // FILTER_D157_PRED
++  {
++      { -2, 8, -1, 3, -1, 2, 0, 1, -1, 4, -1, 3, -1, 2, -1, 2 },
++      { 0, 0, 8, 0, 3, 8, 2, 3, 0, 0, 4, 0, 3, 4, 2, 3 },
++      { 0, 10, 0, 6, 0, 4, 8, 2, 0, 3, 0, 4, 0, 4, 4, 3 },
++      { 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 6, 0, 4, 0, 3, 0 },
++  },
++  // FILTER_PAETH_PRED
++  {
++      { -12, 14, -10, 0, -9, 0, -8, 0, -10, 12, -9, 1, -8, 0, -7, 0 },
++      { 0, 0, 14, 0, 0, 14, 0, 0, 0, 0, 12, 0, 0, 12, 0, 1 },
++      { 0, 14, 0, 12, 0, 11, 14, 10, 0, 0, 0, 0, 0, 1, 12, 1 },
++      { 0, 0, 0, 0, 0, 0, 0, 0, 14, 0, 12, 0, 11, 0, 9, 0 },
++  },
++};
++
++static AOM_FORCE_INLINE __m128i filter_4x2_128(
++    const __m128i pix, const __m128i t01, const __m128i t23, const __m128i t45,
++    const __m128i t60, const __m128i sh01, const __m128i sh23,
++    const __m128i sh45, const __m128i sh60, const __m128i rnd8) {
++  const __m128i s01 = _mm_maddubs_epi16(_mm_shuffle_epi8(pix, sh01), t01);
++  const __m128i s23 = _mm_maddubs_epi16(_mm_shuffle_epi8(pix, sh23), t23);
++  const __m128i s45 = _mm_maddubs_epi16(_mm_shuffle_epi8(pix, sh45), t45);
++  const __m128i s60 = _mm_maddubs_epi16(_mm_shuffle_epi8(pix, sh60), t60);
++  const __m128i sum =
++      _mm_add_epi16(_mm_add_epi16(s01, s23), _mm_add_epi16(s45, s60));
++  const __m128i res = _mm_srai_epi16(_mm_add_epi16(sum, rnd8), 4);
++  return _mm_packus_epi16(res, res);
++}
++
++static AOM_FORCE_INLINE __m256i filter_2x4x2_256(
++    const __m128i pix_lo, const __m128i pix_hi, const __m256i t01,
++    const __m256i t23, const __m256i t45, const __m256i t60,
++    const __m256i sh01, const __m256i sh23, const __m256i sh45,
++    const __m256i sh60, const __m256i rnd8) {
++  const __m256i pix =
++      _mm256_inserti128_si256(_mm256_castsi128_si256(pix_lo), pix_hi, 1);
++  const __m256i s01 = _mm256_maddubs_epi16(_mm256_shuffle_epi8(pix, sh01), t01);
++  const __m256i s23 = _mm256_maddubs_epi16(_mm256_shuffle_epi8(pix, sh23), t23);
++  const __m256i s45 = _mm256_maddubs_epi16(_mm256_shuffle_epi8(pix, sh45), t45);
++  const __m256i s60 = _mm256_maddubs_epi16(_mm256_shuffle_epi8(pix, sh60), t60);
++  const __m256i sum = _mm256_add_epi16(_mm256_add_epi16(s01, s23),
++                                       _mm256_add_epi16(s45, s60));
++  const __m256i res = _mm256_srai_epi16(_mm256_add_epi16(sum, rnd8), 4);
++  return _mm256_packus_epi16(res, res);
++}
++
++static AOM_FORCE_INLINE void store_4x2(uint8_t *dst, ptrdiff_t stride,
++                                       const __m128i out) {
++  xx_storel_32(dst, out);
++  const uint32_t row1 = (uint32_t)_mm_extract_epi32(out, 1);
++  memcpy(dst + stride, &row1, sizeof(row1));
++}
++
++// Pure 128-bit register-kept loop for width == 4 (zero stack buffers, zero
++// store-forwarding stalls, zero YMM state).
++static AOM_NOINLINE void filter_4xh_avx2(uint8_t *dst, ptrdiff_t stride,
++                                         const uint8_t *above,
++                                         const uint8_t *left, int mode,
++                                         int height) {
++  const __m128i t01 =
++      _mm_load_si128((const __m128i *)kFilterIntraTapsPair[mode][0]);
++  const __m128i t23 =
++      _mm_load_si128((const __m128i *)kFilterIntraTapsPair[mode][1]);
++  const __m128i t45 =
++      _mm_load_si128((const __m128i *)kFilterIntraTapsPair[mode][2]);
++  const __m128i t60 =
++      _mm_load_si128((const __m128i *)kFilterIntraTapsPair[mode][3]);
++  const __m128i sh01 = _mm_set1_epi16(0x0100);
++  const __m128i sh23 = _mm_set1_epi16(0x0302);
++  const __m128i sh45 = _mm_set1_epi16(0x0504);
++  const __m128i sh60 = _mm_set1_epi16((short)0x8006);
++  const __m128i rnd8 = _mm_set1_epi16(8);
++
++  const __m128i left_vec =
++      (height == 4) ? xx_loadl_32(left)
++                    : (height == 8 ? xx_loadl_64(left) : xx_loadu_128(left));
++
++  __m128i top_v = _mm_insert_epi8(xx_loadl_32(above - 1), (int8_t)above[3], 4);
++  const __m128i left_01_to_56 = _mm_setr_epi8(-1, -1, -1, -1, -1, 0, 1, -1, -1,
++                                              -1, -1, -1, -1, -1, -1, -1);
++  __m128i pix = _mm_or_si128(top_v, _mm_shuffle_epi8(left_vec, left_01_to_56));
++  __m128i out =
++      filter_4x2_128(pix, t01, t23, t45, t60, sh01, sh23, sh45, sh60, rnd8);
++  store_4x2(dst, stride, out);
++
++  const __m128i left_012_to_056 = _mm_setr_epi8(0, -1, -1, -1, -1, 1, 2, -1, -1,
++                                                -1, -1, -1, -1, -1, -1, -1);
++  const __m128i out_4567_to_1234 = _mm_setr_epi8(
++      -1, 4, 5, 6, 7, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
++
++  __m128i lv = _mm_srli_si128(left_vec, 1);
++  for (int y = 2; y < height; y += 2) {
++    dst += 2 * stride;
++    pix = _mm_or_si128(_mm_shuffle_epi8(out, out_4567_to_1234),
++                       _mm_shuffle_epi8(lv, left_012_to_056));
++    out = filter_4x2_128(pix, t01, t23, t45, t60, sh01, sh23, sh45, sh60, rnd8);
++    store_4x2(dst, stride, out);
++    lv = _mm_srli_si128(lv, 2);
++  }
++}
++
++// In-register 2x4x2 wavefront kernel for width == 8 (zero stack buffers).
++static AOM_NOINLINE void filter_8xh_avx2(uint8_t *dst, ptrdiff_t stride,
++                                         const uint8_t *above,
++                                         const uint8_t *left, int mode,
++                                         int height) {
++  const __m128i t01_128 =
++      _mm_load_si128((const __m128i *)kFilterIntraTapsPair[mode][0]);
++  const __m128i t23_128 =
++      _mm_load_si128((const __m128i *)kFilterIntraTapsPair[mode][1]);
++  const __m128i t45_128 =
++      _mm_load_si128((const __m128i *)kFilterIntraTapsPair[mode][2]);
++  const __m128i t60_128 =
++      _mm_load_si128((const __m128i *)kFilterIntraTapsPair[mode][3]);
++  const __m256i t01 = _mm256_broadcastsi128_si256(t01_128);
++  const __m256i t23 = _mm256_broadcastsi128_si256(t23_128);
++  const __m256i t45 = _mm256_broadcastsi128_si256(t45_128);
++  const __m256i t60 = _mm256_broadcastsi128_si256(t60_128);
++
++  const __m128i sh01_128 = _mm_set1_epi16(0x0100);
++  const __m128i sh23_128 = _mm_set1_epi16(0x0302);
++  const __m128i sh45_128 = _mm_set1_epi16(0x0504);
++  const __m128i sh60_128 = _mm_set1_epi16((short)0x8006);
++  const __m128i rnd8_128 = _mm_set1_epi16(8);
++  const __m256i sh01 = _mm256_set1_epi16(0x0100);
++  const __m256i sh23 = _mm256_set1_epi16(0x0302);
++  const __m256i sh45 = _mm256_set1_epi16(0x0504);
++  const __m256i sh60 = _mm256_set1_epi16((short)0x8006);
++  const __m256i rnd8 = _mm256_set1_epi16(8);
++
++  const __m128i mask_lo5 = _mm_setr_epi8(-1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0,
++                                         0, 0, 0, 0, 0);
++  const __m128i mask_r37_to_56 = _mm_setr_epi8(-1, -1, -1, -1, -1, 3, 7, -1, -1,
++                                               -1, -1, -1, -1, -1, -1, -1);
++  const __m128i mask_left01_to_56 = _mm_setr_epi8(
++      -1, -1, -1, -1, -1, 0, 1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
++  const __m128i mask_left123_to_056 = _mm_setr_epi8(
++      1, -1, -1, -1, -1, 2, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1);
++  const __m128i mask_out4567_to_1234 = _mm_setr_epi8(
++      -1, 4, 5, 6, 7, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
++  const __m128i mask_pair_tl_top = _mm_setr_epi8(
++      7, 12, 13, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
++
++  // cur_top holds 9 bytes: [col -1, col 0 .. col 7].
++  __m128i cur_top =
++      _mm_insert_epi8(_mm_loadl_epi64((const __m128i *)(above - 1)),
++                      (int8_t)above[7], 8);
++  const ptrdiff_t stride2 = stride * 2;
++  const ptrdiff_t stride3 = stride * 3;
++  const ptrdiff_t stride4 = stride * 4;
++
++  for (int y = 0; y < height; y += 4) {
++    const __m128i left4 = xx_loadl_32(left + y);
++
++    // Block (y, 0)
++    const __m128i p0 =
++        _mm_or_si128(_mm_and_si128(cur_top, mask_lo5),
++                     _mm_shuffle_epi8(left4, mask_left01_to_56));
++    const __m128i top0 =
++        filter_4x2_128(p0, t01_128, t23_128, t45_128, t60_128, sh01_128,
++                       sh23_128, sh45_128, sh60_128, rnd8_128);
++
++    // Wavefront: (y, 4) in lo128 and (y + 2, 0) in hi128
++    const __m128i p_top1 =
++        _mm_or_si128(_mm_and_si128(_mm_srli_si128(cur_top, 4), mask_lo5),
++                     _mm_shuffle_epi8(top0, mask_r37_to_56));
++    const __m128i p_bot0 =
++        _mm_or_si128(_mm_shuffle_epi8(top0, mask_out4567_to_1234),
++                     _mm_shuffle_epi8(left4, mask_left123_to_056));
++    const __m256i out2 = filter_2x4x2_256(p_top1, p_bot0, t01, t23, t45, t60,
++                                          sh01, sh23, sh45, sh60, rnd8);
++    const __m128i top1 = _mm256_castsi256_si128(out2);
++    const __m128i bot0 = _mm256_extracti128_si256(out2, 1);
++
++    // Block (y + 2, 4)
++    const __m128i pair_top = _mm_unpacklo_epi64(top0, top1);
++    const __m128i p_bot1 =
++        _mm_or_si128(_mm_shuffle_epi8(pair_top, mask_pair_tl_top),
++                     _mm_shuffle_epi8(bot0, mask_r37_to_56));
++    const __m128i bot1 =
++        filter_4x2_128(p_bot1, t01_128, t23_128, t45_128, t60_128, sh01_128,
++                       sh23_128, sh45_128, sh60_128, rnd8_128);
++
++    // Coalesced 8-byte row stores (zero 4-byte store splitting).
++    const __m128i top_r01 = _mm_unpacklo_epi32(top0, top1);
++    const __m128i bot_r01 = _mm_unpacklo_epi32(bot0, bot1);
++    _mm_storel_epi64((__m128i *)dst, top_r01);
++    _mm_storeh_pi((__m64 *)(dst + stride), _mm_castsi128_ps(top_r01));
++    _mm_storel_epi64((__m128i *)(dst + stride2), bot_r01);
++    const __m128i bot_r1 = _mm_srli_si128(bot_r01, 8);
++    _mm_storel_epi64((__m128i *)(dst + stride3), bot_r1);
++
++    // Next strip's cur_top = [left[y + 3], bot_r1[0..7]] in registers!
++    cur_top = _mm_or_si128(_mm_slli_si128(bot_r1, 1), _mm_srli_si128(left4, 3));
++    dst += stride4;
++  }
++}
++
++// In-register 2x4x2 wavefront kernel for width == 16 and width == 32
++// (zero stack buffers, coalesced 16-byte row stores).
++static AOM_FORCE_INLINE void filter_16_32xh_avx2(uint8_t *dst, ptrdiff_t stride,
++                                                 const uint8_t *above,
++                                                 const uint8_t *left, int mode,
++                                                 int bw, int height) {
++  const __m128i t01_128 =
++      _mm_load_si128((const __m128i *)kFilterIntraTapsPair[mode][0]);
++  const __m128i t23_128 =
++      _mm_load_si128((const __m128i *)kFilterIntraTapsPair[mode][1]);
++  const __m128i t45_128 =
++      _mm_load_si128((const __m128i *)kFilterIntraTapsPair[mode][2]);
++  const __m128i t60_128 =
++      _mm_load_si128((const __m128i *)kFilterIntraTapsPair[mode][3]);
++  const __m256i t01 = _mm256_broadcastsi128_si256(t01_128);
++  const __m256i t23 = _mm256_broadcastsi128_si256(t23_128);
++  const __m256i t45 = _mm256_broadcastsi128_si256(t45_128);
++  const __m256i t60 = _mm256_broadcastsi128_si256(t60_128);
++
++  const __m128i sh01_128 = _mm_set1_epi16(0x0100);
++  const __m128i sh23_128 = _mm_set1_epi16(0x0302);
++  const __m128i sh45_128 = _mm_set1_epi16(0x0504);
++  const __m128i sh60_128 = _mm_set1_epi16((short)0x8006);
++  const __m128i rnd8_128 = _mm_set1_epi16(8);
++  const __m256i sh01 = _mm256_set1_epi16(0x0100);
++  const __m256i sh23 = _mm256_set1_epi16(0x0302);
++  const __m256i sh45 = _mm256_set1_epi16(0x0504);
++  const __m256i sh60 = _mm256_set1_epi16((short)0x8006);
++  const __m256i rnd8 = _mm256_set1_epi16(8);
++
++  const __m128i mask_lo5 = _mm_setr_epi8(-1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0,
++                                         0, 0, 0, 0, 0);
++  const __m128i mask_r37_to_56 = _mm_setr_epi8(-1, -1, -1, -1, -1, 3, 7, -1, -1,
++                                               -1, -1, -1, -1, -1, -1, -1);
++  const __m128i mask_left01_to_56 = _mm_setr_epi8(
++      -1, -1, -1, -1, -1, 0, 1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
++  const __m128i mask_left123_to_056 = _mm_setr_epi8(
++      1, -1, -1, -1, -1, 2, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1);
++  const __m128i mask_out4567_to_1234 = _mm_setr_epi8(
++      -1, 4, 5, 6, 7, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
++  const __m128i mask_pair_tl_top = _mm_setr_epi8(
++      7, 12, 13, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
++
++  // Hold entire above row in registers: tl_hi (byte 15 = col -1), r0 (cols
++  // 0..15), r1 (cols 16..31).
++  __m128i tl_hi = _mm_slli_si128(_mm_cvtsi32_si128((int)above[-1]), 15);
++  __m128i r0 = _mm_loadu_si128((const __m128i *)above);
++  __m128i r1 =
++      (bw == 32) ? _mm_loadu_si128((const __m128i *)(above + 16))
++                 : _mm_setzero_si128();
++
++  const ptrdiff_t stride2 = stride * 2;
++  const ptrdiff_t stride3 = stride * 3;
++  const ptrdiff_t stride4 = stride * 4;
++
++  for (int y = 0; y < height; y += 4) {
++    const __m128i left4 = xx_loadl_32(left + y);
++
++    // --- Columns 0..15 ---
++    // x = 0 (128-bit prologue)
++    const __m128i t0_in =
++        _mm_or_si128(_mm_and_si128(_mm_alignr_epi8(r0, tl_hi, 15), mask_lo5),
++                     _mm_shuffle_epi8(left4, mask_left01_to_56));
++    const __m128i top0 =
++        filter_4x2_128(t0_in, t01_128, t23_128, t45_128, t60_128, sh01_128,
++                       sh23_128, sh45_128, sh60_128, rnd8_128);
++
++    // Pair (top x=4, bot x=0)
++    __m128i p_lo =
++        _mm_or_si128(_mm_and_si128(_mm_srli_si128(r0, 3), mask_lo5),
++                     _mm_shuffle_epi8(top0, mask_r37_to_56));
++    __m128i p_hi =
++        _mm_or_si128(_mm_shuffle_epi8(top0, mask_out4567_to_1234),
++                     _mm_shuffle_epi8(left4, mask_left123_to_056));
++    __m256i o2 = filter_2x4x2_256(p_lo, p_hi, t01, t23, t45, t60, sh01, sh23,
++                                  sh45, sh60, rnd8);
++    const __m128i top1 = _mm256_castsi256_si128(o2);
++    const __m128i bot0 = _mm256_extracti128_si256(o2, 1);
++
++    // Pair (top x=8, bot x=4)
++    p_lo = _mm_or_si128(_mm_and_si128(_mm_srli_si128(r0, 7), mask_lo5),
++                        _mm_shuffle_epi8(top1, mask_r37_to_56));
++    p_hi = _mm_or_si128(
++        _mm_shuffle_epi8(_mm_unpacklo_epi64(top0, top1), mask_pair_tl_top),
++        _mm_shuffle_epi8(bot0, mask_r37_to_56));
++    o2 = filter_2x4x2_256(p_lo, p_hi, t01, t23, t45, t60, sh01, sh23, sh45,
++                          sh60, rnd8);
++    const __m128i top2 = _mm256_castsi256_si128(o2);
++    const __m128i bot1 = _mm256_extracti128_si256(o2, 1);
++
++    // Pair (top x=12, bot x=8)
++    p_lo = _mm_or_si128(_mm_and_si128(_mm_srli_si128(r0, 11), mask_lo5),
++                        _mm_shuffle_epi8(top2, mask_r37_to_56));
++    p_hi = _mm_or_si128(
++        _mm_shuffle_epi8(_mm_unpacklo_epi64(top1, top2), mask_pair_tl_top),
++        _mm_shuffle_epi8(bot1, mask_r37_to_56));
++    o2 = filter_2x4x2_256(p_lo, p_hi, t01, t23, t45, t60, sh01, sh23, sh45,
++                          sh60, rnd8);
++    const __m128i top3 = _mm256_castsi256_si128(o2);
++    const __m128i bot2 = _mm256_extracti128_si256(o2, 1);
++
++    // Coalesce and store top rows (y, y+1) for cols 0..15 in two 16B stores.
++    const __m128i t01_p = _mm_unpacklo_epi32(top0, top1);
++    const __m128i t23_p = _mm_unpacklo_epi32(top2, top3);
++    _mm_storeu_si128((__m128i *)dst, _mm_unpacklo_epi64(t01_p, t23_p));
++    _mm_storeu_si128((__m128i *)(dst + stride),
++                     _mm_unpackhi_epi64(t01_p, t23_p));
++
++    if (bw == 16) {
++      // Epilogue: bot x=12
++      p_hi = _mm_or_si128(
++          _mm_shuffle_epi8(_mm_unpacklo_epi64(top2, top3), mask_pair_tl_top),
++          _mm_shuffle_epi8(bot2, mask_r37_to_56));
++      const __m128i bot3 =
++          filter_4x2_128(p_hi, t01_128, t23_128, t45_128, t60_128, sh01_128,
++                         sh23_128, sh45_128, sh60_128, rnd8_128);
++      const __m128i b01_p = _mm_unpacklo_epi32(bot0, bot1);
++      const __m128i b23_p = _mm_unpacklo_epi32(bot2, bot3);
++      _mm_storeu_si128((__m128i *)(dst + stride2),
++                       _mm_unpacklo_epi64(b01_p, b23_p));
++      const __m128i next_r0 = _mm_unpackhi_epi64(b01_p, b23_p);
++      _mm_storeu_si128((__m128i *)(dst + stride3), next_r0);
++      r0 = next_r0;
++    } else {
++      // --- Columns 16..31 (seamless 2x4x2 wavefront continuation!) ---
++      // Pair (top x=16, bot x=12)
++      p_lo = _mm_or_si128(_mm_and_si128(_mm_alignr_epi8(r1, r0, 15), mask_lo5),
++                          _mm_shuffle_epi8(top3, mask_r37_to_56));
++      p_hi = _mm_or_si128(
++          _mm_shuffle_epi8(_mm_unpacklo_epi64(top2, top3), mask_pair_tl_top),
++          _mm_shuffle_epi8(bot2, mask_r37_to_56));
++      o2 = filter_2x4x2_256(p_lo, p_hi, t01, t23, t45, t60, sh01, sh23, sh45,
++                            sh60, rnd8);
++      const __m128i top4 = _mm256_castsi256_si128(o2);
++      const __m128i bot3 = _mm256_extracti128_si256(o2, 1);
++
++      // Store bot rows (y+2, y+3) for cols 0..15 in two 16B stores.
++      const __m128i b01_p = _mm_unpacklo_epi32(bot0, bot1);
++      const __m128i b23_p = _mm_unpacklo_epi32(bot2, bot3);
++      _mm_storeu_si128((__m128i *)(dst + stride2),
++                       _mm_unpacklo_epi64(b01_p, b23_p));
++      const __m128i next_r0 = _mm_unpackhi_epi64(b01_p, b23_p);
++      _mm_storeu_si128((__m128i *)(dst + stride3), next_r0);
++
++      // Pair (top x=20, bot x=16)
++      p_lo = _mm_or_si128(_mm_and_si128(_mm_srli_si128(r1, 3), mask_lo5),
++                          _mm_shuffle_epi8(top4, mask_r37_to_56));
++      p_hi = _mm_or_si128(
++          _mm_shuffle_epi8(_mm_unpacklo_epi64(top3, top4), mask_pair_tl_top),
++          _mm_shuffle_epi8(bot3, mask_r37_to_56));
++      o2 = filter_2x4x2_256(p_lo, p_hi, t01, t23, t45, t60, sh01, sh23, sh45,
++                            sh60, rnd8);
++      const __m128i top5 = _mm256_castsi256_si128(o2);
++      const __m128i bot4 = _mm256_extracti128_si256(o2, 1);
++
++      // Pair (top x=24, bot x=20)
++      p_lo = _mm_or_si128(_mm_and_si128(_mm_srli_si128(r1, 7), mask_lo5),
++                          _mm_shuffle_epi8(top5, mask_r37_to_56));
++      p_hi = _mm_or_si128(
++          _mm_shuffle_epi8(_mm_unpacklo_epi64(top4, top5), mask_pair_tl_top),
++          _mm_shuffle_epi8(bot4, mask_r37_to_56));
++      o2 = filter_2x4x2_256(p_lo, p_hi, t01, t23, t45, t60, sh01, sh23, sh45,
++                            sh60, rnd8);
++      const __m128i top6 = _mm256_castsi256_si128(o2);
++      const __m128i bot5 = _mm256_extracti128_si256(o2, 1);
++
++      // Pair (top x=28, bot x=24)
++      p_lo = _mm_or_si128(_mm_and_si128(_mm_srli_si128(r1, 11), mask_lo5),
++                          _mm_shuffle_epi8(top6, mask_r37_to_56));
++      p_hi = _mm_or_si128(
++          _mm_shuffle_epi8(_mm_unpacklo_epi64(top5, top6), mask_pair_tl_top),
++          _mm_shuffle_epi8(bot5, mask_r37_to_56));
++      o2 = filter_2x4x2_256(p_lo, p_hi, t01, t23, t45, t60, sh01, sh23, sh45,
++                            sh60, rnd8);
++      const __m128i top7 = _mm256_castsi256_si128(o2);
++      const __m128i bot6 = _mm256_extracti128_si256(o2, 1);
++
++      // Epilogue: bot x=28
++      p_hi = _mm_or_si128(
++          _mm_shuffle_epi8(_mm_unpacklo_epi64(top6, top7), mask_pair_tl_top),
++          _mm_shuffle_epi8(bot6, mask_r37_to_56));
++      const __m128i bot7 =
++          filter_4x2_128(p_hi, t01_128, t23_128, t45_128, t60_128, sh01_128,
++                         sh23_128, sh45_128, sh60_128, rnd8_128);
++
++      // Store top & bot rows for cols 16..31 in four 16B stores.
++      const __m128i t45_p = _mm_unpacklo_epi32(top4, top5);
++      const __m128i t67_p = _mm_unpacklo_epi32(top6, top7);
++      _mm_storeu_si128((__m128i *)(dst + 16), _mm_unpacklo_epi64(t45_p, t67_p));
++      _mm_storeu_si128((__m128i *)(dst + stride + 16),
++                       _mm_unpackhi_epi64(t45_p, t67_p));
++
++      const __m128i b45_p = _mm_unpacklo_epi32(bot4, bot5);
++      const __m128i b67_p = _mm_unpacklo_epi32(bot6, bot7);
++      _mm_storeu_si128((__m128i *)(dst + stride2 + 16),
++                       _mm_unpacklo_epi64(b45_p, b67_p));
++      const __m128i next_r1 = _mm_unpackhi_epi64(b45_p, b67_p);
++      _mm_storeu_si128((__m128i *)(dst + stride3 + 16), next_r1);
++
++      r0 = next_r0;
++      r1 = next_r1;
++    }
++
++    tl_hi = _mm_slli_si128(left4, 12);  // moves left[y+3] from byte 3 to byte 15
++    dst += stride4;
++  }
++}
++
++void av1_filter_intra_predictor_avx2(uint8_t *dst, ptrdiff_t stride,
++                                     TX_SIZE tx_size, const uint8_t *above,
++                                     const uint8_t *left, int mode) {
++  const int bw = tx_size_wide[tx_size];
++  const int bh = tx_size_high[tx_size];
++  assert(bw >= 4 && bw <= 32 && bh >= 4 && bh <= 32);
++
++  if (bw == 4) {
++    filter_4xh_avx2(dst, stride, above, left, mode, bh);
++  } else if (bw == 8) {
++    filter_8xh_avx2(dst, stride, above, left, mode, bh);
++  } else {
++    filter_16_32xh_avx2(dst, stride, above, left, mode, bw, bh);
++  }
++}
+-- 
+2.98.0.rc2.307.g244b56dba8-goog
+
